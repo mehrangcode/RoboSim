@@ -1,3 +1,5 @@
+import { captureFields, restoreFields } from '@robosim/sim-core';
+
 /**
  * Hitachi HD44780 character LCD controller (datasheet ADE-207-272), driven over a 4- or 8-bit bus.
  * `latch` is one falling edge of E with RS, R/W and the data lines of that moment.
@@ -21,6 +23,19 @@ export class Hd44780 {
   private busyUntil = 0;
   /** High nibble of a 4-bit transfer waiting for its low half. */
   private pending: { rs: boolean; nibble: number } | null = null;
+
+  /**
+   * Keyframe state (IT-9, ADR-027): the chip is plain data (RAM, cursor, shift, busy timing), so the
+   * generic walker copies everything and restore writes the existing instance — the glass state a
+   * checkpoint carries must land in place because the backpack model holds this one object.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this);
+  }
+
+  restoreState(state: Record<string, unknown>): void {
+    restoreFields(this, state);
+  }
 
   /** One E falling edge: in 4-bit mode `data` carries D7–D4 in its upper nibble. */
   latch(rs: boolean, rw: boolean, data: number, t: number): void {

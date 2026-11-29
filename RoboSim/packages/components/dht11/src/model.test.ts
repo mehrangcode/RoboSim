@@ -1,4 +1,10 @@
-import { validateManifest, type ComponentIO, type Level } from '@robosim/sim-core';
+import {
+  captureFields,
+  restoreFields,
+  validateManifest,
+  type ComponentIO,
+  type Level,
+} from '@robosim/sim-core';
 import { bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
 import { definition, manifest, type Dht11, type Dht11State } from './index.js';
@@ -89,5 +95,18 @@ describe('sensor.dht11', () => {
     const { b } = rig(6);
     b.run(0.01);
     expect(b.models['dht']?.faults().map((f) => f.code)).toEqual(['OVER_VOLTAGE']);
+  });
+
+  it('checkpoints through its OpenDrainWatch latches without a per-model adapter', () => {
+    // The model has no snapshotState; the walker copies its fields and finds `watch` restorable.
+    const { b, dht } = rig();
+    b.run(1.2);
+    dht.mcuMode(0, 'output', 0, b.sim.now, { scheduleMcuInput: () => undefined } as unknown as ComponentIO);
+    const checkpoint = captureFields(dht);
+    const target = rig();
+    const fresh = target.dht;
+    restoreFields(fresh, checkpoint);
+    // The captured "holding the line low" latch travelled into the fresh model's own watch.
+    expect((fresh as unknown as { watch: { low: boolean } }).watch.low).toBe(true);
   });
 });

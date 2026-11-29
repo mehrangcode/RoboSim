@@ -91,8 +91,7 @@ function loadMinimap(): boolean {
   }
 }
 
-/** edit: build the circuit · run: interact with parts of the running simulation · view: look only. */
-export type CanvasMode = 'edit' | 'run' | 'view';
+export type CanvasMode = 'edit' | 'run' | 'view' | 'history';
 
 /** What an armed multimeter probe picks next (FR-SIM-13). */
 export type ProbeArm = 'red' | 'black' | 'wire' | 'part';
@@ -826,9 +825,11 @@ export function CircuitCanvas({
             ? t('editor:canvas.runHelp')
             : mode === 'view'
               ? t('editor:canvas.viewHelp')
-              : drawing
-                ? t('editor:canvas.drawing')
-                : t('editor:canvas.help')}
+              : mode === 'history'
+                ? t('editor:canvas.historyHelp')
+                : drawing
+                  ? t('editor:canvas.drawing')
+                  : t('editor:canvas.help')}
       </p>
     </div>
   );

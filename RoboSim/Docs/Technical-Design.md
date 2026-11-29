@@ -1833,39 +1833,39 @@ export interface DamageRecord {
 
 ```ts
 // MainToWorker (new)
-| { readonly type: 'seek'; readonly slice: number }                // view the exact state at `slice` (run must be paused)
+| { readonly type: 'seek'; readonly slice: number }                // parks and pauses the live run as needed
 | { readonly type: 'fork' }                                        // make the viewed state the live run (resume from here)
 | { readonly type: 'seekLive' }                                    // back to the end of the original run
-// WorkerToMain (new)
-| { readonly type: 'seeked'; readonly slice: number; readonly exact: true; readonly via: 'keyframe' | 'replay'; readonly ms: number }
-| { readonly type: 'progress'; readonly task: 'seek' | 'fastForward'; readonly done: number; readonly total: number }
+// WorkerToMain (timeline messages; see protocol.ts for full declarations)
+| { readonly type: 'seeked'; readonly slice: number; readonly exact: true; readonly via: 'keyframe' | 'replay'; readonly ms: number; readonly generation: number }
+| { readonly type: 'progress'; readonly task?: 'seek' | 'fastForward'; readonly done: number; readonly total: number }
 | { readonly type: 'timeline'; readonly endSlice: number; readonly keyframes: readonly number[] }  // slider ticks
+| { readonly type: 'live'; readonly slice: number; readonly forked?: true }
 ```
 
-- **Keyframe capture.** **new** `KeyframeStore` in `packages/sim-runtime/src/keyframes.ts` is owned by `SimHost`'s `Run`. Every K = 1000 slices it calls **new** `captureKeyframe(scenario, logger): Keyframe`, which in turn calls `snapshotState()` on every stateful object (contract in ADR-027):
+- **Keyframe capture.** **new** `KeyframeStore` in `packages/sim-runtime/src/keyframes.ts` is owned by `SimHost`'s `Run`. Every 200 slices it schedules `captureKeyframe(scenario, slice, cursor)`, which in turn calls `snapshotState()` on every stateful object (contract in ADR-027):
   - `Simulation` (scheduler fields, MNA stamps and warm-start, solutions, per-component `Prng`);
   - each `ComponentModel`;
   - `McuCore`;
   - `McuBus`;
   - `PlanckWorld`;
-  - non-view observers: `SafetyMonitor`, `ChallengeTracker`, `InputLogger.next`.
+  - non-view observers: `SafetyMonitor` and `ChallengeTracker`; the runtime captures `InputLogger.cursor` separately.
 
-  The keyframe is an in-worker JS value. It is never posted, because it includes the planck object-graph clone, which is not structured-cloneable by design.
+  Keyframes are internal worker data. Planck graph snapshots retain engine prototypes, so they are never posted or persisted.
 - **Retention.**
-  - Last 30 s: every 1 s.
-  - 30–120 s: every 5 s.
-  - Older: every 20 s.
-  - Hard cap 48 MB, estimated by `Keyframe.bytes`. When the cap is hit, the oldest keyframes are thinned first.
-  - Slice 0 is not stored: it is rebuilt by `buildRun`.
-- **Quiescent capture point.** A keyframe is taken at the first slice boundary ≥ the due slice where `AvrUnoCore.canSnapshot()` is true (no opaque clock event pending, see ADR-027). It retries for up to 64 slices; otherwise it skips this period and records `skipped`.
+  - Latest 60 s: keep every successful capture, even if quiescent checkpoints land fewer than 200 slices apart.
+  - 60–120 s: thin to 1 s spacing.
+  - Older: thin to 5 s spacing.
+  - Cap retained checkpoints at 48 MiB in estimated bytes (`Keyframe.bytes`). Reject a single oversized checkpoint and thin oldest-first as necessary. Slice 0 is always reproducible from the source and seed.
+- **Quiescent capture point.** The worker captures on a slice boundary at or after the due slice only if `AvrUnoCore.canSnapshot()` is true. It skips the capture period when opaque pending work persists beyond the retry window.
 - **Seek(t).**
   1. Pick the nearest keyframe ≤ t, or slice 0.
   2. `const view = buildRun(run.source, run.seed)` with the same options (tolerance, fault plan: IT-12/13), plus a fresh `InputLogger(view, entries)` over the original run's full entries.
   3. Call `restoreKeyframe(view, kf)`. This writes into the freshly built objects **in place**, so all closures and topology built by `buildRun` stay valid.
   4. Run `HeadlessRun.runTo(t)`-equivalent unpaced with `progress` every 50 ms wall.
-  5. Publish a snapshot from `view`.
+  5. Publish the tagged view snapshot and its discrete safety state. Re-simulation never appends to the parked run's serial, scope, or logic history.
 
-  The original `run` is parked untouched, so `seekLive` is instant. While a view is active, `control: 'run'` is refused with a hint to "Resume from here".
+  The original `run` is parked untouched, so `seekLive` returns without replay. View frames carry a seek generation; the client drops stale snapshots. The editor disables ordinary transport and simulation inputs while inspecting the past. IT-8's damage Replay is the exception: after seeking, Run plays forward with the recorded inputs, leaving the parked run and its log intact.
 - **Fork.** `view` becomes the live run.
   1. `InputLogger` gets **new** `truncateAfter(slice)`, which drops entries with `slice > t`. Entries at `slice == t` were already applied after slice t's observers, so they are kept.
   2. Instruments re-subscribe on the new run (as on `load`).
@@ -1876,7 +1876,7 @@ export interface DamageRecord {
   - a capture failed its self-check.
 
   The `seeked.via` field tells the UI, which shows "slow seek: N s" estimates (`slices × measured ms/slice`).
-- **Self-check (debug builds and tests).** After each capture in tests, `restore(capture(x))` on a fresh build is compared by state hash: `stateHash(view) === stateHash(run)`, where `stateHash` hashes the JSON of all `snapshotState()` outputs (the planck graph via a canonical walk). On mismatch the run degrades to replay and an `error` event is logged.
+- **Self-check.** Tests can verify `restore(capture(x))` using `selfCheckKeyframe`. It hashes a fresh restored graph with `stateHash`, which preserves references, typed-array bytes, and special numbers without using JSON. The live path drops checkpoints that fail restore and seeks by replay instead.
 - **UI.** **new** `apps/web/src/editor/timeline-bar.tsx` under the toolbar:
   - A range slider with keyframe ticks, damage and finding markers (shapes, not colour only), a time label in `useFormat` digits, and ±step buttons.
   - Keyboard: Left/Right step 10 ms, with Shift 1 s, Home/End.
@@ -1908,26 +1908,28 @@ export interface DamageRecord {
 - Capture is a pure read: deep copies, no field writes, and no `dirty` change.
 - Restore happens only on fresh instances that are never used for the parked live run.
 - Forked runs replay from slice 0 with the truncated log + new entries; `forkOf` is ignored by replay.
-- No `ENGINE_VERSION` bump is needed. The planck patch only moves two closures to the prototype (identical arithmetic), and goldens must stay byte-identical. If the implementer must touch anything result-affecting, the slice bumps `sim-core` and re-records.
+- No `ENGINE_VERSION` bump. The Planck patch makes callbacks rebindable without changing simulation arithmetic; the committed golden files are unchanged.
 
-**Entitlements.** Free.
+**Entitlements.** Free and available by default; no rollout flag.
 
 **Performance budget.**
 
 | Item | Limit |
 |---|---|
-| Capture | ≤ 2 ms per keyframe at 1/1000 slices (≤ 0.7 %) |
+| Capture | ≤ 2 ms median at the live 200-slice cadence |
 | Keyframe size | ≤ 200 KB typical (MCU ≈ 4 KB, circuit stamps + solutions ≤ 40 KB, planck graph ≤ 100 KB, components ≤ 50 KB) |
 | Worker memory | ≤ 48 MB keyframes + one parked run (≈ 2× scenario memory) |
 | Main memory | ≤ 24 MB frame history |
-| Exact seek, recent 30 s | ≤ 1000 slices re-sim ≈ 0.3 s |
-| Exact seek, older | ≤ 1.5 s (5 s spacing) or ≤ 6 s (20 s spacing) |
-| Replay fallback | ≈ 0.3 ms/slice |
+| Exact seek, full 60 s reference run | < 300 ms from request through exact-frame publication |
+| Exact seek, older or without a checkpoint | Cancellable, with rebuild progress |
+| Replay fallback | Depends on circuit cost and distance from the closest usable checkpoint |
+
+**Implemented and measured (2026-11-29).** Across 60-second Blink, MOSFET ramp and sumo runs, the worker suite's worst exact seek was 164.30 ms, median captures were 0.20–0.64 ms, and peak retained checkpoints were 35.9 MiB. An end-to-end Chromium sweep on the 60-second MOSFET ramp run measured 208.13 ms worst. Keyboard seek, live return, fork and visible damage replay passed in English and Persian. A fork keeps recorded serial, logic and scope data up to its slice, but restarts measured power history and refills the damage recorder's rolling window.
 
 **Tests.**
 
 - `packages/sim-core/src/state.test.ts`: walker copies primitives, typed arrays and nested plain objects in place, keeps object identity (a `ReactiveState` shared with the MNA branch stays shared), and refuses functions, `Map` of models and unknown class instances unless they are registered.
-- `packages/boards/avr-uno/src/snapshot.test.ts`:
+- `packages/boards/avr-uno/test/snapshot.test.ts`:
   - Capture at random cycles of `blink`/`serial`/`servo`, restore into a fresh core, run 100 k cycles: `cpu.data`, pins and UART bytes are identical.
   - Shape-drift test: the own property names of each avr8js peripheral class at 0.21.1 are frozen, so an avr8js upgrade fails loudly.
 - `packages/sim-core/src/world/planck-snapshot.test.ts`: a sumo push with contacts, cloned mid-contact, continues bit-identically for 2 000 steps (body transforms compared bit for bit).

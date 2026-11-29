@@ -123,6 +123,16 @@ export class ScopeBuffer {
     if (data.length) this.version++;
   }
 
+  /** Fork (IT-9): drops readings after `sliceInclusive` (slice k was taken after slice k). */
+  trimAfter(sliceInclusive: number): void {
+    const end = sliceInclusive + 1;
+    if (end >= this.end) return;
+    this.end = Math.max(this.start, end);
+    for (const list of this.pwm)
+      while (list.length > 1 && (list.at(-1)?.slice ?? 0) > sliceInclusive) list.pop();
+    this.version++;
+  }
+
   /** Sub-step samples of `ch` (empty without fine mode). */
   fine(ch: number): FineTrace {
     const f = this.fineStore[ch];

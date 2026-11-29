@@ -52,6 +52,20 @@ export class PinCapture {
     this.version++;
   }
 
+  /** Fork (IT-9): drops edges at or after `cycleExclusive` (a future that never happened). */
+  trimAfter(cycleExclusive: number): void {
+    for (const trace of this.traces) {
+      let end = trace.cycles.length;
+      while (end > 0 && (trace.cycles[end - 1] ?? 0) >= cycleExclusive) end--;
+      if (end < trace.cycles.length) {
+        trace.cycles.length = end;
+        trace.levels.length = end;
+      }
+    }
+    this.until = Math.min(this.until, cycleExclusive);
+    this.version++;
+  }
+
   /** Seconds from the start of the capture to `cycle`. */
   seconds(cycle: number): number {
     return (cycle - this.startCycle) / this.clockHz;

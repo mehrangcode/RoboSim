@@ -1,6 +1,8 @@
 import {
   RegisterPort,
+  captureFields,
   dmath,
+  restoreFields,
   sonarRange,
   stampPullUp,
   type ComponentIO,
@@ -202,6 +204,20 @@ export class Vl53l0x implements ComponentModel<Vl53l0xProps, Vl53l0xState> {
       rangeMm: this.rangeMm,
       timingBudgetUs: measurementTimingBudgetUs((r) => this.page(0)[r] ?? 0),
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): the register pages, ranging schedule and GPIO state are mutable and
+   * walked; `random` closes over the per-component Prng and `device` over this very model — both are
+   * deterministic bindings `init` recreates on a fresh build (the Prng itself is restored in place), so
+   * they are omitted. `port` snapshots itself (its pointer latch), restored into the existing instance.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['random', 'device']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   private address(): number {

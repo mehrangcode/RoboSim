@@ -36,6 +36,68 @@ interface Node {
   /** End of run: pending goals fail, provisional outcomes become final. */
   finish(): void;
   view(): NodeView;
+  /** Plain-data capture of the mutable node state (IT-9, ADR-027); no functions, no config objects. */
+  snapshotState(): unknown;
+  /** Writes captured state back in place; the target is an identically built fresh tree. */
+  restoreState(state: unknown): void;
+}
+
+type Scalar = null | boolean | number | string;
+
+/**
+ * Own enumerable scalar properties of a node: every mutable leaf/composite field (`status`, `final`,
+ * `index`, `laps`, `since`, `time`, `collisions`, `ratio`, `seen`) plus scalar config identical in a
+ * fresh build. Arrays (`children`, `zones`), class instances (`re`) and functions are not scalars.
+ */
+function scalarFields(node: object): Record<string, Scalar> {
+  const out: Record<string, Scalar> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (
+      value === null ||
+      typeof value === 'boolean' ||
+      typeof value === 'number' ||
+      typeof value === 'string'
+    ) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function asRecord(state: unknown, what: string): Record<string, unknown> {
+  if (typeof state !== 'object' || state === null || Array.isArray(state)) {
+    throw new TypeError(`${what}: corrupt checkpoint state`);
+  }
+  return state as Record<string, unknown>;
+}
+
+function restoreScalars(
+  node: object,
+  state: Record<string, unknown>,
+  what: string,
+  omit: readonly string[] = [],
+): void {
+  for (const [key, value] of Object.entries(state)) {
+    if (omit.includes(key)) continue;
+    if (!Object.hasOwn(node, key)) throw new TypeError(`${what}: unknown state field '${key}'`);
+    if (
+      value !== null &&
+      typeof value !== 'boolean' &&
+      typeof value !== 'number' &&
+      typeof value !== 'string'
+    ) {
+      throw new TypeError(`${what}: non-scalar state field '${key}'`);
+    }
+    (node as Record<string, unknown>)[key] = value;
+  }
+}
+
+function restoreChildren(children: readonly Node[], state: Record<string, unknown>, what: string): void {
+  const saved = state['children'];
+  if (!Array.isArray(saved) || saved.length !== children.length) {
+    throw new TypeError(`${what}: checkpoint children mismatch`);
+  }
+  children.forEach((child, i) => child.restoreState(saved[i]));
 }
 
 /** Shared progress the score needs (first matching leaf wins). */
@@ -58,6 +120,13 @@ abstract class Leaf implements Node {
   finish(): void {
     if (this.status === 'pending') this.status = 'failed';
     this.final = true;
+  }
+  /** Every mutable leaf field is a scalar; regexes and config live outside the captured record. */
+  snapshotState(): unknown {
+    return scalarFields(this);
+  }
+  restoreState(state: unknown): void {
+    restoreScalars(this, asRecord(state, this.constructor.name), this.constructor.name);
   }
   protected met(): void {
     this.status = 'met';
@@ -338,6 +407,14 @@ class All implements Node {
       children: this.children.map((c) => c.view()),
     };
   }
+  snapshotState(): unknown {
+    return { ...scalarFields(this), children: this.children.map((c) => c.snapshotState()) };
+  }
+  restoreState(state: unknown): void {
+    const s = asRecord(state, 'All');
+    restoreScalars(this, s, 'All', ['children']);
+    restoreChildren(this.children, s, 'All');
+  }
 }
 
 class Any implements Node {
@@ -378,6 +455,14 @@ class Any implements Node {
       children: this.children.map((c) => c.view()),
     };
   }
+  snapshotState(): unknown {
+    return { ...scalarFields(this), children: this.children.map((c) => c.snapshotState()) };
+  }
+  restoreState(state: unknown): void {
+    const s = asRecord(state, 'Any');
+    restoreScalars(this, s, 'Any', ['children']);
+    restoreChildren(this.children, s, 'Any');
+  }
 }
 
 class Not implements Node {
@@ -397,6 +482,14 @@ class Not implements Node {
   }
   view(): NodeView {
     return { type: 'not', status: this.status, final: this.final, params: {}, children: [this.child.view()] };
+  }
+  snapshotState(): unknown {
+    return { child: this.child.snapshotState() };
+  }
+  restoreState(state: unknown): void {
+    const s = asRecord(state, 'Not');
+    if (!Object.hasOwn(s, 'child')) throw new TypeError('Not: checkpoint child missing');
+    this.child.restoreState(s['child']);
   }
 }
 
@@ -464,6 +557,16 @@ export class ConditionTree {
 
   view(): NodeView {
     return this.root.view();
+  }
+
+  /** Plain-data capture of every node's mutable state (IT-9); the tree shape itself is rebuilt from the spec. */
+  snapshotState(): unknown {
+    return this.root.snapshotState();
+  }
+
+  /** Restores in place into an identically built tree (same spec, same arena). */
+  restoreState(state: unknown): void {
+    this.root.restoreState(state);
   }
 
   metrics(state: TickState): ChallengeMetrics {

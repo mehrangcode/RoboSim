@@ -1,4 +1,6 @@
 import {
+  captureFields,
+  restoreFields,
   stampPullUp,
   type ComponentIO,
   type ComponentModel,
@@ -153,6 +155,19 @@ export class Lcd1602I2c implements ComponentModel<LcdProps, LcdState> {
       blinkVisible: this.lcd.blinkOn && Math.floor(this.now / BLINK_HALF_S) % 2 === 0,
       currentMa: this.stampedA * 1000,
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): the port latch, supply and contrast are walked; the nested HD44780
+   * snapshots itself and is restored into the existing chip. `device` closes over this model — a
+   * deterministic binding `init` recreates on a fresh build — so it is omitted.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['device']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   private writePort(byte: number, time: number): void {

@@ -233,6 +233,16 @@ export class SerialLog {
     this.size = 0;
     this.version++;
   }
+
+  /** Fork (IT-9): drops chunks stamped at or after `sliceExclusive` (a future that never happened). */
+  trimAfter(sliceExclusive: number): void {
+    let end = this.chunks.length;
+    while (end > 0 && (this.chunks[end - 1]?.slice ?? 0) >= sliceExclusive) end--;
+    if (end === this.chunks.length) return;
+    for (let i = end; i < this.chunks.length; i++) this.size -= this.chunks[i]?.bytes.length ?? 0;
+    this.chunks = this.chunks.slice(0, end);
+    this.version++;
+  }
 }
 
 /** Serial output kept for export and diff (FR-SIM-21): the same cap as the grader's `MAX_SERIAL_CHARS`. */
@@ -258,6 +268,20 @@ export class SerialArchive {
       this.truncated = c.bytes.length > room;
       this.version++;
     }
+  }
+
+  /** Fork (IT-9): drops chunks stamped at or after `sliceExclusive`. */
+  trimAfter(sliceExclusive: number): void {
+    let end = this.chunks.length;
+    while (end > 0 && (this.chunks[end - 1]?.slice ?? 0) >= sliceExclusive) end--;
+    if (end === this.chunks.length) return;
+    let bytes = 0;
+    for (let i = 0; i < end; i++) bytes += this.chunks[i]?.bytes.length ?? 0;
+    this.chunks.length = end;
+    this.bytes = bytes;
+    // The archive holds everything the forked run will emit again, so it is no longer truncated.
+    this.truncated = false;
+    this.version++;
   }
 }
 

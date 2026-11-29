@@ -1,6 +1,6 @@
 import { PITCH, addComponent, blankProject } from '@robosim/circuit-canvas';
 import { BOARD_PART, type BuildResult, type ProjectDocument } from '@robosim/shared';
-import type { InputLog, MainToWorker, PostMortem } from '@robosim/sim-runtime/client';
+import type { PostMortem } from '@robosim/sim-runtime/client';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
@@ -142,10 +142,8 @@ const burnt: PostMortem = {
   code: { serialLine: null, changedPins: [] },
 };
 
-const isLoad = (m: MainToWorker): m is Extract<MainToWorker, { type: 'load' }> => m.type === 'load';
-
 describe('damage post-mortem in the editor (US-SIM-12)', () => {
-  it('a damage announces a toast that opens the What happened? tab; Replay fast-forwards to 5 s before', async () => {
+  it('a damage announces a toast and Replay seeks to 5 s before without replacing the live run', async () => {
     const { user, worker } = await open();
     await run(user, worker);
     expect(screen.queryByRole('radio', { name: 'What happened?' })).toBeNull();
@@ -159,43 +157,13 @@ describe('damage post-mortem in the editor (US-SIM-12)', () => {
     expect(screen.getByText(/the current into LED \(a\) reached 60\.00 mA/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Replay last 5 s' }));
-    expect(worker.sent.at(-1)).toEqual({ type: 'exportLog' });
-    const project = (worker.sent.findLast(isLoad) as { project: ProjectDocument }).project;
-    const log: InputLog = {
-      engineVersion: 'test',
-      scenario: null,
-      project,
-      firmware: { format: 'ihex', text: ':00000001FF\n', sha256: 'c'.repeat(64) },
-      seed: 3,
-      entries: [
-        { slice: 100, kind: 'serial', text: 'a' },
-        { slice: 7000, kind: 'serial', text: 'after' },
-      ],
-      endSlice: 7500,
-    };
-    worker.reply({ type: 'inputLog', log });
-    await vi.waitFor(() => expect(worker.sent.findLast(isLoad)).toHaveProperty('fastForwardTo'));
-    expect(worker.sent.findLast(isLoad)).toMatchObject({
-      type: 'load',
-      seed: 3,
-      inputLog: [{ slice: 100, kind: 'serial', text: 'a' }],
-      fastForwardTo: 1000,
-    });
-    // The tab stays with the kept record while the replay reloads and fast-forwards.
-    worker.load({
-      scenario: null,
-      title: 'Burn',
-      kind: 'bench',
-      staticFindings: [],
-      pins: [],
-      serial: false,
-      code: project.code.files,
-      project,
-      parts: [],
-    });
-    worker.reply({ type: 'progress', done: 400, total: 1000 });
+    expect(worker.sent.at(-1)).toEqual({ type: 'seek', slice: 1000 });
+    expect(worker.sent.filter((message) => message.type === 'load')).toHaveLength(1);
+    worker.reply({ type: 'progress', task: 'seek', done: 400, total: 1000 });
     expect(screen.getByText(/Replaying to 5 s before the damage… 40%/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(worker.sent.at(-1)).toEqual({ type: 'control', action: 'pause' });
+    const cancel = screen.getAllByRole('button', { name: 'Cancel' }).at(-1);
+    if (!cancel) throw new Error('Replay cancel is missing');
+    await user.click(cancel);
+    expect(worker.sent.at(-1)).toEqual({ type: 'seekLive' });
   });
 });

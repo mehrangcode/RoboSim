@@ -285,7 +285,7 @@
 
 ## ADR-027 — Full-state snapshot and restore contract for time travel
 
-- **Status.** Proposed (2026-11-02, insight & tooling track; accept when the slice that needs it starts).
+- **Status.** Accepted (2026-11-29, IT-9).
 - **Context.**
   - FR-SIM-17 needs to show any past moment exactly and to resume a run from it.
   - Re-simulating from slice 0 costs ≈ 0.3 ms per simulated ms, which takes too long for long runs.
@@ -299,24 +299,24 @@
     - Capture is a pure read: deep copies, and no field or `dirty` changes.
     - `restoreState(snapshotState())` on an identically built instance yields a state for which continuing is bit-identical to the original.
   - **Components: generic walker by default** (`sim-core/src/state.ts`).
-    - It copies own enumerable data fields: primitives, typed arrays (`.set`), plain objects and arrays recursively, and `Map`/`Set` of primitives.
+    - It copies primitives, typed arrays, plain objects and arrays recursively, maps with primitive keys and supported values, and sets of primitives.
     - It writes into the existing objects, so references shared with the solver (`ReactiveState` in an MNA branch) stay shared.
-    - It refuses functions-as-state, unknown class instances and references to other models, unless the class is registered (`Prng`) or the model implements `snapshotState` itself.
+    - It refuses functions as state, unknown class instances, and references to other models. Explicit adapters omit fresh-instance bindings and save mutable fields, including nested helpers such as an I²C register pointer.
     - A refusal disables keyframing for that run, which falls back to replay. It is never a silent partial restore.
   - **MNA.** `MnaCircuit.exportState` saves the stamp lists exactly as last stamped, with each reactive branch's state located by owner and field path at capture time, plus the warm-start regions and the device operating points. The LU cache is dropped: it is bit-identical when rebuilt. Solutions (`Solution`, `AveragedSolution`, `WeightedSolution`) are serialised structurally. Nothing is restamped or re-solved on restore.
   - **PRNG.** `Simulation` keeps each component's `Prng`, and restore sets the words in place (`Prng.setState`), so existing closures stay valid.
   - **avr8js (pinned 0.21.1).**
     - The state includes `cpu.data`, `pc`, `cycles`, pending-interrupt state, the EEPROM backend and the peripherals' own data fields, plus RoboSim's queues and level maps.
-    - Clock events are captured as descriptors through a registry that wraps `cpu.addClockEvent`: timer `count` (bound method), and RoboSim's SPI, TWI and USART frame callbacks.
-    - avr8js-internal closures that cannot be identified (ADC conversion result, EEPROM write) are "opaque". A keyframe is taken only at a slice boundary with no opaque event pending: it retries for up to 64 slices, else that keyframe is skipped.
+    - Timer counts and RoboSim's SPI completion and USART transmit callbacks are represented by descriptors. The restored queue preserves absolute deadlines and same-cycle order.
+    - ADC conversion, EEPROM write, USART receive, and TWI timing closures are opaque. A capture retries at quiescent boundaries for up to 64 slices, then skips the period if opaque work is still pending.
     - A shape-drift test freezes the peripherals' field lists.
   - **planck.js (patched 1.5.0).**
     - The world's object graph is deep-cloned with prototypes preserved, cycles handled and immutable shapes shared, then swapped into `PlanckWorld`. Body references are rebound by body-list order, and the contact listener is re-attached (`attachListeners`).
-    - The pnpm patch moves `BroadPhase.query` and `queryCallback` from per-instance closures to prototype methods, so a cloned graph carries no stale closures.
+    - The patch moves broad-phase query closures to prototype methods and exposes the contact evaluator registry. Snapshots hold shape-pair IDs, not callbacks. Restore rebinds the evaluator functions and fresh listeners and pool factories.
     - These keyframes live only in worker memory and are not portable.
   - **Keyframes**:
-    - every 1000 slices with thinning (1 s, then 5 s, then 20 s);
-    - 48 MB cap;
+    - Capture every 200 slices; retain all captures across the latest 60 seconds, then thin to 1 s and 5 s spacing.
+    - 48 MiB retained-checkpoint budget (estimated bytes);
     - seek = nearest keyframe + deterministic re-simulation with the run's input log;
     - fork = the restored run becomes live with the log truncated after the slice (`InputLog.forkOf` is informational; replay from 0 is the source of truth).
   - **Verification.**

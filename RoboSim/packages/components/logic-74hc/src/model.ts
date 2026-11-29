@@ -1,8 +1,10 @@
 import {
   HC_FAMILY,
   HC_SCHMITT,
+  captureFields,
   isUndefinedLevel,
   logicLevel,
+  restoreFields,
   stampPushPull,
   type ComponentIO,
   type ComponentModel,
@@ -188,6 +190,19 @@ export class GateArray implements ComponentModel<GateArrayProps, GateArrayState>
       undefinedInputs: powered ? this.undefinedInputs : 0,
       damaged: this.damaged,
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): input levels, outputs and thresholds are walked. `variant` carries
+   * the gate function (`logic`) as a closure — static per part type and recreated by the constructor on
+   * a fresh build — so it is omitted, not walked.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['variant']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   private powered(): boolean {

@@ -2,7 +2,7 @@ import { MAX_PROBE_PINS, type PinCapture } from '@robosim/sim-runtime/client';
 import { Button } from '@robosim/ui';
 import { useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { durationParts, measureAt, nearestEdge, tracePath } from './analyzer.js';
+import { captureThrough, durationParts, measureAt, nearestEdge, tracePath } from './analyzer.js';
 import { useFormat } from './format.js';
 import { niceTicks } from './plotter.js';
 import { useWidth } from './use-width.js';
@@ -41,10 +41,11 @@ type View =
  */
 export function LogicAnalyzer({
   pins,
-  capture,
+  capture: liveCapture,
   probing,
   probe,
   onClear,
+  throughSlice,
 }: {
   /** MCU pins that can be recorded (the wired ones). */
   pins: readonly string[];
@@ -53,6 +54,7 @@ export function LogicAnalyzer({
   probing: readonly string[] | null;
   probe: (pins: readonly string[] | null) => void;
   onClear: () => void;
+  throughSlice?: number | undefined;
 }) {
   const { t } = useTranslation();
   const fmt = useFormat();
@@ -63,7 +65,15 @@ export function LogicAnalyzer({
   const [cursors, setCursors] = useState<{ a: number | null; b: number | null }>({ a: null, b: null });
   const drag = useRef<{ x: number; from: number; moved: boolean } | null>(null);
 
-  const recording = probing !== null;
+  const inspecting = throughSlice !== undefined;
+  const liveVersion = liveCapture?.version;
+  const capture = useMemo(
+    () =>
+      liveCapture && throughSlice !== undefined ? captureThrough(liveCapture, throughSlice) : liveCapture,
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` marks in-place appends.
+    [liveCapture, liveVersion, throughSlice],
+  );
+  const recording = probing !== null && !inspecting;
   const choose = (pin: string, on: boolean) => {
     const next = on ? [...selected, pin].slice(0, MAX_PROBE_PINS) : selected.filter((p) => p !== pin);
     // Keep the header order.
@@ -201,7 +211,7 @@ export function LogicAnalyzer({
                 <input
                   type="checkbox"
                   checked={on}
-                  disabled={!on && selected.length >= MAX_PROBE_PINS}
+                  disabled={inspecting || (!on && selected.length >= MAX_PROBE_PINS)}
                   onChange={(e) => choose(pin, e.target.checked)}
                 />
                 <span className="ltr">{pin}</span>
@@ -217,7 +227,7 @@ export function LogicAnalyzer({
           ) : (
             <Button
               size="sm"
-              disabled={!selected.length}
+              disabled={inspecting || !selected.length}
               onClick={() => {
                 setCursors({ a: null, b: null });
                 setView({ follow: true, span: view.span });
@@ -244,7 +254,7 @@ export function LogicAnalyzer({
           <Button
             size="sm"
             variant="ghost"
-            disabled={!capture || recording}
+            disabled={inspecting || !capture || recording}
             onClick={() => {
               setCursors({ a: null, b: null });
               onClear();

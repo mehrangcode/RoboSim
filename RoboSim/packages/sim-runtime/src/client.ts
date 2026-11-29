@@ -13,6 +13,7 @@ import type {
   WorkerToMain,
 } from './protocol.js';
 import { PinCapture } from './capture.js';
+import { FrameHistory } from './history.js';
 import { ScopeBuffer } from './scope.js';
 import { SharedSnapshotReader, unpackSnapshot, type SnapshotData } from './snapshot-channel.js';
 import { SnapshotDecoder } from './snapshot-codec.js';
@@ -51,6 +52,9 @@ export interface EnergyView {
   readonly series: ReadonlyMap<string, Float32Array>;
 }
 
+type ViewState = Pick<Frame, 'faults' | 'findings' | 'damaged'>;
+const UNKNOWN_VIEW_STATE: ViewState = { faults: [], findings: [], damaged: { parts: [], pins: [] } };
+
 interface MeasureBatch {
   readonly slices: number;
   readonly data: Float32Array;
@@ -66,6 +70,23 @@ interface MeasureBatch {
 export class SimClient {
   scene: SceneInfo | null = null;
   frame: Frame | null = null;
+  /**
+   * The parked live endpoint's frame (IT-9): the last frame accepted in live mode. While a past
+   * view is shown it stays frozen there, so the timeline always knows the run's live end.
+   */
+  liveFrame: Frame | null = null;
+  /** Past view being shown (IT-9): exact state at `slice`, reached via keyframe or replay. */
+  viewing: {
+    readonly slice: number;
+    readonly via: 'keyframe' | 'replay';
+    readonly generation: number;
+  } | null = null;
+  /** An exact seek in flight (progress in slices), or null. */
+  seekProgress: { readonly done: number; readonly total: number } | null = null;
+  /** Timeline slider ticks of the run (IT-9): parked end slice and keyframe slices. */
+  timeline: { readonly endSlice: number; readonly keyframes: readonly number[] } | null = null;
+  /** Sampled live frames for preview while dragging the timeline (IT-9 layer 1); reset per load. */
+  history = new FrameHistory();
   error: string | null = null;
   /** Firmware output decoded as sent (UTF-8, newest {@link SERIAL_TAIL_CHARS}). */
   serial = '';
@@ -89,6 +110,7 @@ export class SimClient {
   private decoder = new SnapshotDecoder();
   private reader: SharedSnapshotReader | null = null;
   private hot: HotFrame | null = null;
+  private viewState: ViewState = UNKNOWN_VIEW_STATE;
   private findings: readonly FindingView[] = [];
   private faults: readonly Fault[] = [];
   private damaged: Damage = { parts: [], pins: [] };
@@ -120,6 +142,12 @@ export class SimClient {
         this.reader = null;
         this.hot = null;
         this.frame = null;
+        this.liveFrame = null;
+        this.viewing = null;
+        this.viewState = UNKNOWN_VIEW_STATE;
+        this.seekProgress = null;
+        this.timeline = null;
+        this.history = new FrameHistory();
         this.findings = [];
         this.faults = [];
         this.damaged = { parts: [], pins: [] };
@@ -136,6 +164,7 @@ export class SimClient {
         return this.decode(unpackSnapshot(msg.buffer));
       case 'dict':
         this.decoder.apply(msg.delta);
+        this.history.applyDict(msg.delta);
         return false;
       case 'serial':
         for (const c of msg.chunks) this.serial += this.utf8.decode(c.bytes, { stream: true });
@@ -192,13 +221,71 @@ export class SimClient {
         return true;
       }
       case 'progress':
-        this.fastForward =
-          msg.cancelled || msg.done >= msg.total ? null : { done: msg.done, total: msg.total };
+        if (msg.task === 'seek')
+          this.seekProgress =
+            msg.cancelled || msg.done >= msg.total ? null : { done: msg.done, total: msg.total };
+        else
+          this.fastForward =
+            msg.cancelled || msg.done >= msg.total ? null : { done: msg.done, total: msg.total };
         return true;
+      case 'seeked':
+        this.viewing = { slice: msg.slice, via: msg.via, generation: msg.generation };
+        this.viewState = UNKNOWN_VIEW_STATE;
+        this.seekProgress = null;
+        return true;
+      case 'viewState':
+        if (this.viewing?.generation !== msg.generation) return false;
+        this.viewState = { faults: msg.faults, findings: msg.findings, damaged: msg.damaged };
+        return this.hot?.view === msg.generation && this.merge();
+      case 'timeline':
+        this.timeline = { endSlice: msg.endSlice, keyframes: msg.keyframes };
+        return true;
+      case 'live': {
+        const forked = msg.forked === true;
+        this.viewing = null;
+        this.viewState = UNKNOWN_VIEW_STATE;
+        this.seekProgress = null;
+        if (forked) this.trimForkedFuture(msg.slice);
+        else this.frame = this.liveFrame;
+        return true;
+      }
       case 'error':
         this.error = msg.message;
         return true;
     }
+  }
+
+  /**
+   * Fork (IT-9): the future after `slice` never happened, so recorded histories truncate there.
+   * Subscriptions and everything at or before the slice survive untouched. The energy series
+   * restarts (its buckets are wall-derived and cannot be cut by slice).
+   */
+  private trimForkedFuture(slice: number): void {
+    this.history.trimAfter(slice);
+    this.serialLog.trimAfter(slice);
+    this.serialArchive.trimAfter(slice);
+    this.scope?.trimAfter(slice);
+    if (this.capture) {
+      const cycle = (slice * this.capture.clockHz) / 1000;
+      this.capture.trimAfter(cycle);
+    }
+    this.postmortems = this.postmortems.filter((p) => p.record.slice <= slice);
+    this.energy = null;
+    // Events re-post from the forked run; until they arrive the state at the fork slice is unknown
+    // here, so nothing is shown rather than the discarded future's.
+    this.findings = [];
+    this.faults = [];
+    this.damaged = { parts: [], pins: [] };
+  }
+
+  /**
+   * Approximate preview of a past moment while dragging the timeline (IT-9 layer 1): the nearest
+   * sampled live frame at or before `slice`, or null before the first sample. Hot state (parts,
+   * pins, robot, challenge) is exact for the sample's slice. Discrete events are only known after seek.
+   */
+  previewAt(slice: number): Frame | null {
+    const hot = this.history.previewAt(slice) as HotFrame | null;
+    return hot ? { ...hot, ...UNKNOWN_VIEW_STATE } : null;
   }
 
   /**
@@ -275,13 +362,26 @@ export class SimClient {
   }
 
   private decode(data: SnapshotData): boolean {
-    this.hot = this.decoder.decode(data.count, data.values, data.tags) as unknown as HotFrame;
-    return this.merge();
+    const hot = this.decoder.decode(data.count, data.values, data.tags) as unknown as HotFrame;
+    // Stale-frame guard (IT-9): a frame counts only when its view tag matches the mode — untagged
+    // frames are live, tagged frames belong to one seek generation. Transport coalescing can deliver
+    // a superseded write after a newer seek, `seekLive` or `fork`; those are dropped here.
+    const tagged = typeof hot.view === 'number' ? hot.view : null;
+    if (tagged !== null) {
+      if (!this.viewing || this.viewing.generation !== tagged) return false;
+    } else if (this.viewing) return false;
+    this.hot = hot;
+    const changed = this.merge();
+    if (tagged === null) this.history.record(Math.round(hot.simTime * 1000), hot.seq, data);
+    return changed;
   }
 
   private merge(): boolean {
-    if (!this.hot) return false;
-    this.frame = { ...this.hot, faults: this.faults, findings: this.findings, damaged: this.damaged };
+    if (!this.hot || this.hot.view !== this.viewing?.generation) return false;
+    this.frame = this.viewing
+      ? { ...this.hot, ...this.viewState }
+      : { ...this.hot, faults: this.faults, findings: this.findings, damaged: this.damaged };
+    if (!this.viewing) this.liveFrame = this.frame;
     return true;
   }
 }
@@ -334,6 +434,13 @@ export {
 } from './serial-diff.js';
 export type { DecodedSerial, SerialLine } from './serial.js';
 export { packSnapshot } from './snapshot-channel.js';
+export {
+  FrameHistory,
+  HISTORY_BUDGET_BYTES,
+  HISTORY_INTERVAL_SLICES,
+  HISTORY_THIN_SPACING_SLICES,
+  type FrameSample,
+} from './history.js';
 export type * from './protocol.js';
 // Types only: grading itself runs in a worker (`grade` from the engine entry).
 export type { GradeJob, GradeResult, Pose, Trace, TraceSample } from './grade.js';

@@ -34,11 +34,15 @@ export class Prng {
   }
 
   static fromState(state: readonly number[]): Prng {
-    if (state.length !== 4 || state.every((w) => w === 0))
-      throw new RangeError('Prng state must be 4 words, not all zero');
     const p = new Prng();
-    p.s.set(state);
+    p.setState(state);
     return p;
+  }
+
+  setState(state: readonly number[]): void {
+    if (state.length !== 4 || state.some((w) => w >>> 0 !== w) || state.every((w) => w === 0))
+      throw new RangeError('Prng state must be 4 uint32 words, not all zero');
+    this.s.set(state);
   }
 
   state(): number[] {

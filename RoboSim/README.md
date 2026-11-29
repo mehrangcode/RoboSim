@@ -67,7 +67,9 @@
 
 block-based coding · 2D/3D view toggle · phone (SMS) sign-in and two-factor authentication · one-click kit purchase and PDF exports · classes, assignments, and autograding · LMS (LTI 1.3) and SSO · community gallery and competitions · upload to a real board · Arduino Nano, Mega, and Raspberry Pi Pico.
 
-**Insight & tooling track** ([Release Plan §3 IT](Docs/Release-Plan.md#it--insight--tooling-track), [TD §18](Docs/Technical-Design.md#18-insight-and-tooling-track-it); wiring ↔ sketch check, virtual multimeter, oscilloscope with fine mode, power budget with battery life, serial log export/diff, find a part by function, wiring hints with Tidy, and damage post-mortem done): virtual multimeter · oscilloscope · power budget and battery life · damage post-mortem · time-travel scrubber · ghost runs · shareable run links · fault injection · tolerance mode · sketch tests · "explain this net" · cost optimizer · find a part by function · wiring tidy · serial log diff · parameter sweep / PID tuner · random arenas · projector mode · source-level debugger.
+**Insight & tooling track** ([Release Plan §3 IT](Docs/Release-Plan.md#it--insight--tooling-track), [TD §18](Docs/Technical-Design.md#18-insight-and-tooling-track-it)): IT-1 through IT-9 include wiring ↔ sketch checks, lab instruments, serial export and diff, part search by function, wiring Tidy, damage post-mortem, and time travel. When a simulation is running, drag the timeline to inspect the past. **Back to live** keeps the original run. **Resume from here** branches at the selected time and starts running again.
+
+Next: ghost runs · shareable run links · fault injection · tolerance mode · sketch tests · "explain this net" · cost optimizer · parameter sweep / PID tuner · random arenas · projector mode · source-level debugger.
 
 Full scope: [PRD](Docs/PRD.md) · timeline: [Release Plan](Docs/Release-Plan.md).
 

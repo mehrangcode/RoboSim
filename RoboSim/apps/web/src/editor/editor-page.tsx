@@ -109,6 +109,7 @@ import { useLayout, useSizeClass, type Pane } from './use-layout.js';
 import { BomPanel, type BomTab } from '../bom/bom-panel.js';
 import { bomApi, type BomClient } from '../lib/bom-api.js';
 import { openCloudProject, useCloudSync, type CloudOpen, type OpenResult } from './use-cloud-sync.js';
+import { TimelineBar } from './timeline-bar.js';
 import { useRun } from './use-run.js';
 
 const SPEEDS = ['0.25', '0.5', '1', '2', '4'] as const;
@@ -495,6 +496,68 @@ function Workspace({
     : compileSketch;
   const run = useRun({ send, scene, compileSketch: cloudCompile, locale: i18n.language });
   const running = frame?.running ?? false;
+  const [scrub, setScrub] = useState<{
+    phase: 'preview' | 'seeking';
+    slice: number;
+    scene: typeof scene;
+  } | null>(null);
+  const [pmReplay, setPmReplay] = useState<{ target: number; scene: typeof scene } | null>(null);
+  const currentScrub = run.ready && scrub?.scene === scene ? scrub : null;
+  const currentReplay = run.ready && pmReplay?.scene === scene ? pmReplay : null;
+  const seeked = currentScrub?.phase === 'seeking' && sim.viewing?.slice === currentScrub.slice;
+  if (scrub && (!currentScrub || seeked)) setScrub(null);
+  if (pmReplay && !currentReplay) setPmReplay(null);
+  const scrubMode =
+    currentScrub?.phase === 'preview'
+      ? 'preview'
+      : (currentScrub && !seeked) || sim.seekProgress
+        ? 'seeking'
+        : sim.viewing
+          ? 'past'
+          : 'live';
+  const inspecting = run.ready && scrubMode !== 'live';
+  const replayControls = scrubMode === 'past' && currentReplay !== null;
+  const replayReady =
+    replayControls &&
+    !running &&
+    frame !== null &&
+    Math.round(frame.simTime * 1000) === currentReplay?.target;
+  const endSlice = Math.max(
+    sim.timeline?.endSlice ?? 0,
+    Math.round((sim.liveFrame?.simTime ?? frame?.simTime ?? 0) * 1000),
+  );
+  const viewedSlice = currentScrub?.slice ?? Math.round((frame?.simTime ?? 0) * 1000);
+  const visibleFrame = scrubMode === 'preview' ? sim.previewAt(viewedSlice) : frame;
+  const historicalSlice = inspecting
+    ? visibleFrame
+      ? Math.round(visibleFrame.simTime * 1000)
+      : viewedSlice
+    : undefined;
+
+  const previewTimeline = (slice: number) => {
+    if (currentScrub?.phase !== 'preview' && running) send({ type: 'control', action: 'pause' });
+    setPmReplay(null);
+    setScrub({ phase: 'preview', slice, scene });
+  };
+  const goLive = () => {
+    setPmReplay(null);
+    setScrub(null);
+    send({ type: 'seekLive' });
+  };
+  const seek = (slice: number) => {
+    setScrub({ phase: 'seeking', slice, scene });
+    send({ type: 'seek', slice });
+  };
+  const seekTimeline = (slice: number) => {
+    if (slice >= endSlice) return goLive();
+    setPmReplay(null);
+    seek(slice);
+  };
+  const stopRun = () => {
+    if (run.phase === 'edit') return;
+    if (inspecting) send({ type: 'seekLive' });
+    run.stop();
+  };
 
   // Autosave on every change (a cloud project's draft is kept by useCloudSync); an edit while running stops the run.
   useEffect(() => {
@@ -502,7 +565,7 @@ function Workspace({
     if (!cloudOpen && !readOnly) saveStored({ project: current, pristine });
   });
   const { watch } = run;
-  useEffect(() => watch(current));
+  useEffect(() => watch(current, inspecting ? () => send({ type: 'seekLive' }) : undefined));
   // After an applied AI suggestion renders, keep it as a version (the checkpoint saves what is on screen).
   useEffect(() => {
     const label = aiVersion.current;
@@ -514,7 +577,7 @@ function Workspace({
 
   /** Shows `next` in the workspace. */
   const load = (next: ProjectDocument, demoId: ScenarioId | null = null) => {
-    if (run.phase !== 'edit') run.stop();
+    stopRun();
     reset(next);
     setFiles(next.code.files);
     setPristine(runKey(next));
@@ -568,7 +631,7 @@ function Workspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- react to the scene arriving only
   }, [scene]);
   const openDemo = (id: ScenarioId) => {
-    if (run.phase !== 'edit') run.stop();
+    stopRun();
     opening.current = id;
     send({ type: 'load', scenario: id });
   };
@@ -599,7 +662,10 @@ function Workspace({
         saveStored({ project: current, pristine }) ? t('shell:editor.saved') : t('shell:editor.saveFailed'),
       );
   };
-  const runOrPause = () => void run.start(current, running);
+  const runOrPause = () => {
+    if (!inspecting) void run.start(current, running);
+    else if (replayControls) send({ type: 'control', action: running ? 'pause' : 'run' });
+  };
   // A verified run belongs to the run it graded: stopping (or an edit) discards it.
   const clearVerified = verified.clear;
   useEffect(() => {
@@ -633,16 +699,16 @@ function Workspace({
     if (layout.collapsed.dock) toggle('dock');
     setMobileTab('monitor');
   };
-  const canVerify = run.ready && !!frame?.simTime && verified.state.status !== 'grading';
-  const step = () => run.ready && !running && send({ type: 'control', action: 'step' });
-  const resetRun = () => run.ready && send({ type: 'control', action: 'reset' });
+  const canVerify = run.ready && !inspecting && !!frame?.simTime && verified.state.status !== 'grading';
+  const step = () => run.ready && !inspecting && !running && send({ type: 'control', action: 'step' });
+  const resetRun = () => run.ready && !inspecting && send({ type: 'control', action: 'reset' });
 
   // Keyboard shortcuts (FR-WRK-02).
   const keys = useRef({ runOrPause, stop: () => {}, step, resetRun, save });
   /** Toggles the command palette; refreshed after each render, once its commands are defined. */
   const openPalette = useRef(() => {});
   useEffect(() => {
-    keys.current = { runOrPause, stop: () => run.phase !== 'edit' && run.stop(), step, resetRun, save };
+    keys.current = { runOrPause, stop: stopRun, step, resetRun, save };
   });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -671,14 +737,12 @@ function Workspace({
     };
   }, []);
 
-  const live = run.ready ? frame : null;
+  const live = run.ready ? visibleFrame : null;
   const partTypes = useMemo(() => Object.fromEntries(doc.components.map((c) => [c.id, c.type])), [doc]);
-  // Damage post-mortems (FR-SIM-16): the run's records; kept for this circuit while a replay reloads it.
-  const pmCircuit = runKey(current);
-  const [pmKept, setPmKept] = useState<{ key: string; list: readonly PostMortem[] } | null>(null);
-  if (sim.postmortems.length && pmKept?.list !== sim.postmortems)
-    setPmKept({ key: pmCircuit, list: sim.postmortems });
-  const postmortems = sim.postmortems.length ? sim.postmortems : pmKept?.key === pmCircuit ? pmKept.list : [];
+  const postmortems =
+    historicalSlice === undefined || currentReplay
+      ? sim.postmortems
+      : sim.postmortems.filter((pm) => pm.record.slice <= historicalSlice);
   const [pmShown, setPmShown] = useState<string | null>(null);
   const [pmToast, setPmToast] = useState<PostMortem | null>(null);
   const [pmSeen, setPmSeen] = useState<PostMortem | null>(null);
@@ -687,18 +751,63 @@ function Workspace({
     setPmSeen(newestPm);
     setPmToast(newestPm);
   }
-  /** A replay: requested (the old run may still report running), then paused before the damage until Run. */
-  const [pmReplay, setPmReplay] = useState<'requested' | 'paused' | null>(null);
-  if (pmReplay === 'requested' && !running) setPmReplay('paused');
-  if (pmReplay === 'paused' && running) setPmReplay(null);
   const [pmHighlight, setPmHighlight] = useState<CanvasHighlight | null>(null);
-  const sound = useBuzzerAudio(live?.parts, running);
+  const [findingTimes, setFindingTimes] = useState<{
+    scene: typeof scene;
+    slices: ReadonlyMap<string, number>;
+  }>(() => ({ scene, slices: new Map() }));
+  const liveFindingKeys = [...new Set((sim.liveFrame?.findings ?? []).map(findingKey))];
+  if (
+    findingTimes.scene !== scene ||
+    liveFindingKeys.length !== findingTimes.slices.size ||
+    liveFindingKeys.some((key) => !findingTimes.slices.has(key))
+  ) {
+    const previous = findingTimes.scene === scene ? findingTimes.slices : null;
+    setFindingTimes({
+      scene,
+      slices: new Map(liveFindingKeys.map((key) => [key, previous?.get(key) ?? endSlice])),
+    });
+  }
+  const keyframes = sim.timeline?.keyframes ?? [];
+  const timeline = run.ready && endSlice > 0 && (
+    <TimelineBar
+      liveSlice={endSlice}
+      slice={viewedSlice}
+      mode={scrubMode}
+      keyframes={keyframes}
+      markers={[
+        ...Array.from(new Set(findingTimes.slices.values()), (slice) => ({
+          slice,
+          kind: 'finding' as const,
+        })),
+        ...Array.from(new Set(sim.postmortems.map(({ record }) => record.slice)), (slice) => ({
+          slice,
+          kind: 'damage' as const,
+        })),
+      ]}
+      progress={sim.seekProgress}
+      {...(scrubMode === 'seeking' && viewedSlice > 0 && !keyframes.some((slice) => slice <= viewedSlice)
+        ? { slowEstimateSeconds: (viewedSlice * 0.3) / 1000 }
+        : {})}
+      onPreview={previewTimeline}
+      onSeek={seekTimeline}
+      onGoLive={goLive}
+      onFork={() => {
+        setPmReplay(null);
+        setPmToast(null);
+        setScrub(null);
+        clearVerified();
+        send({ type: 'fork' });
+      }}
+    />
+  );
+  const sound = useBuzzerAudio(live?.parts, running && (!inspecting || replayControls));
   // Virtual multimeter (FR-SIM-13): probes on the canvas while its dock tab is shown; view-only.
   const meter = useMultimeter({
     doc,
     sim,
     active: dockTab === 'meter' && (size === 'narrow' || !layout.collapsed.dock),
-    run: !run.ready ? 'none' : running ? 'running' : 'paused',
+    run: !run.ready || inspecting ? 'none' : running ? 'running' : 'paused',
   });
   // Oscilloscope (FR-SIM-14): records while it has channels, so its history survives tab switches.
   const scope = useScope({
@@ -713,10 +822,15 @@ function Workspace({
     sim,
     active: dockTab === 'power' && (size === 'narrow' || !layout.collapsed.dock),
     projectKey: cloudOpen?.id ?? 'local',
-    runReady: run.ready,
+    runReady: run.ready && !inspecting,
   });
-  const canvasMode: CanvasMode =
-    run.phase === 'live' ? 'run' : size === 'narrow' || readOnly ? 'view' : 'edit';
+  const canvasMode: CanvasMode = inspecting
+    ? 'history'
+    : run.phase === 'live'
+      ? 'run'
+      : size === 'narrow' || readOnly
+        ? 'view'
+        : 'edit';
 
   // Arena (FR-ARN-05/06): picked from the built-ins; the start pose is edited on the stopped view.
   const docRobot = useMemo(() => robotOf(doc), [doc]);
@@ -804,25 +918,10 @@ function Workspace({
     setDockTab('safety');
     showFinding(findingKey(pm.record.finding));
   };
-  /**
-   * Post-mortem "Replay the last 5 s" (TD §18.8, before IT-9's seek): reloads the run with its inputs up to
-   * the damage, runs it unpaced to 5 s before, and waits paused there; Run then shows the damage again.
-   */
-  const replayDamage = async (pm: PostMortem) => {
-    const log = await sim.exportLog();
-    clearVerified();
-    const source = log.scenario
-      ? { scenario: log.scenario }
-      : { project: log.project, firmware: log.firmware };
-    const to = Math.max(0, pm.record.slice - POSTMORTEM_WINDOW_S * 1000);
-    setPmReplay('requested');
-    send({
-      type: 'load',
-      ...source,
-      seed: log.seed,
-      inputLog: log.entries.filter((e) => e.slice <= pm.record.slice),
-      ...(to > 0 ? { fastForwardTo: to } : {}),
-    });
+  const replayDamage = (pm: PostMortem) => {
+    const target = Math.max(0, pm.record.slice - POSTMORTEM_WINDOW_S * 1000);
+    setPmReplay({ scene, target });
+    seek(target);
   };
   const startTidy = () => {
     tidy.start();
@@ -895,9 +994,11 @@ function Workspace({
       mode={canvasMode}
       live={live?.parts}
       damaged={live?.damaged.parts}
-      onInput={(componentId, name, value) => send({ type: 'input', componentId, name, value })}
+      onInput={(componentId, name, value) => {
+        if (!inspecting) send({ type: 'input', componentId, name, value });
+      }}
       highlight={highlight}
-      probe={scope.canvasProbe ?? meter.canvasProbe}
+      probe={inspecting ? undefined : (scope.canvasProbe ?? meter.canvasProbe)}
       hintedWires={readOnly ? undefined : hintedWires}
       tidy={tidy}
       convention={wireConvention}
@@ -946,6 +1047,7 @@ function Workspace({
         arena={scene.arena}
         robot={scene.robot ?? null}
         frame={live}
+        historical={inspecting}
         project={scene.project}
         label={scene.title}
         className="block h-full w-full"
@@ -1108,7 +1210,7 @@ function Workspace({
         ) : shownDock === 'verify' ? (
           <VerifyPanel
             state={verified.state}
-            frame={live}
+            frame={sim.liveFrame ?? live}
             serial={sim.serial}
             onCompareSerial={() => openDiff('live', 'verified')}
           />
@@ -1161,7 +1263,12 @@ function Workspace({
             }
           />
         ) : shownDock === 'scope' ? (
-          <Oscilloscope doc={doc} scope={scope} run={!run.ready ? 'none' : running ? 'running' : 'paused'} />
+          <Oscilloscope
+            doc={doc}
+            scope={scope}
+            run={!run.ready ? 'none' : running ? 'running' : 'paused'}
+            throughSlice={historicalSlice}
+          />
         ) : shownDock === 'power' ? (
           <PowerPanel
             doc={doc}
@@ -1180,10 +1287,10 @@ function Workspace({
             onSelect={setPmShown}
             onShow={showDamage}
             onFix={live ? fixDamage : undefined}
-            onReplay={run.ready ? (pm) => void replayDamage(pm) : undefined}
-            fastForward={sim.fastForward}
-            onCancelReplay={() => send({ type: 'control', action: 'pause' })}
-            replayReady={pmReplay === 'paused' && !sim.fastForward}
+            onReplay={run.ready && scrubMode !== 'seeking' ? replayDamage : undefined}
+            fastForward={currentReplay ? sim.seekProgress : null}
+            onCancelReplay={goLive}
+            replayReady={replayReady}
           />
         ) : !live || !scene ? (
           <p className="text-sm text-ink-muted">{t('shell:editor.dock.notRunning')}</p>
@@ -1196,6 +1303,7 @@ function Workspace({
             probing={sim.probing}
             probe={sim.probe}
             onClear={sim.clearCapture}
+            throughSlice={historicalSlice}
           />
         ) : shownDock === 'challenge' && live.challenge ? (
           <ChallengePanel challenge={live.challenge} send={send} />
@@ -1206,6 +1314,7 @@ function Workspace({
             archive={sim.serialArchive}
             fileBase={fileBase(doc)}
             send={send}
+            throughSlice={historicalSlice}
             onClear={clearSerial}
             onCompare={() =>
               verifiedSerial
@@ -1247,16 +1356,24 @@ function Workspace({
         runOrPause,
         {
           shortcut: 'F5',
-          disabled: run.phase === 'building',
+          disabled: run.phase === 'building' || (inspecting && !replayControls),
         },
       ),
-      cmd('step', t('shell:lab.controls.step'), step, { shortcut: 'F10', disabled: !run.ready || running }),
-      cmd('stop', t('shell:editor.stop'), () => run.stop(), {
+      cmd('step', t('shell:lab.controls.step'), step, {
+        shortcut: 'F10',
+        disabled: !run.ready || running || inspecting,
+      }),
+      cmd('stop', t('shell:editor.stop'), stopRun, {
         shortcut: 'Shift+F5',
         disabled: run.phase !== 'live',
       }),
-      cmd('reset', t('shell:lab.controls.reset'), resetRun, { shortcut: 'F6', disabled: !run.ready }),
-      cmd('replay', t('shell:lab.controls.replay'), () => void replay(), { disabled: !run.ready }),
+      cmd('reset', t('shell:lab.controls.reset'), resetRun, {
+        shortcut: 'F6',
+        disabled: !run.ready || inspecting,
+      }),
+      cmd('replay', t('shell:lab.controls.replay'), () => void replay(), {
+        disabled: !run.ready || inspecting,
+      }),
       cmd('exportLog', t('shell:lab.controls.exportLog'), () => void exportInputLog(), {
         disabled: !run.ready,
       }),
@@ -1448,7 +1565,7 @@ function Workspace({
         size="sm"
         data-tour="run"
         onClick={runOrPause}
-        disabled={run.phase === 'building'}
+        disabled={run.phase === 'building' || (inspecting && !replayControls)}
         aria-busy={run.phase === 'building'}
         aria-keyshortcuts="F5"
       >
@@ -1464,7 +1581,7 @@ function Workspace({
         size="sm"
         variant="secondary"
         onClick={step}
-        disabled={!run.ready || running}
+        disabled={!run.ready || running || inspecting}
         aria-keyshortcuts="F10"
       >
         {t('shell:lab.controls.step')}
@@ -1472,16 +1589,22 @@ function Workspace({
       <Button
         size="sm"
         variant="secondary"
-        onClick={() => run.stop()}
+        onClick={stopRun}
         disabled={run.phase !== 'live'}
         aria-keyshortcuts="Shift+F5"
       >
         {t('shell:editor.stop')}
       </Button>
-      <Button size="sm" variant="secondary" onClick={resetRun} disabled={!run.ready} aria-keyshortcuts="F6">
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={resetRun}
+        disabled={!run.ready || inspecting}
+        aria-keyshortcuts="F6"
+      >
         {t('shell:lab.controls.reset')}
       </Button>
-      <Button size="sm" variant="secondary" onClick={() => void replay()} disabled={!run.ready}>
+      <Button size="sm" variant="secondary" onClick={() => void replay()} disabled={!run.ready || inspecting}>
         {t('shell:lab.controls.replay')}
       </Button>
       <Button size="sm" variant="secondary" onClick={() => void exportInputLog()} disabled={!run.ready}>
@@ -1722,6 +1845,7 @@ function Workspace({
       <div className={frameClass}>
         <h1 className="sr-only">{t('shell:editor.title')}</h1>
         {toolbar}
+        {timeline}
         {alerts}
         {size === 'narrow' && (
           <p role="note" className="border-b border-line bg-surface-raised px-3 py-1.5 text-sm">
@@ -1773,6 +1897,7 @@ function Workspace({
     <div className={frameClass}>
       <h1 className="sr-only">{t('shell:editor.title')}</h1>
       {toolbar}
+      {timeline}
       {alerts}
       <div className="flex min-h-0 flex-1">
         {guidePane &&

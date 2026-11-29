@@ -7,13 +7,16 @@ import type { ProjectDocument } from '@robosim/shared';
 import { initCodeAnalysis } from '@robosim/code-analysis';
 import { nodeCodeAnalysisWasm } from '@robosim/code-analysis/node';
 import {
+  KEYFRAME_BUDGET_BYTES,
   MeasureHub,
   SCENARIOS,
   ScopeRecorder,
+  SimHost,
   buildRun,
   builtinSource,
   type MeasureProbe,
   type ScenarioId,
+  type WorkerToMain,
 } from '@robosim/sim-runtime';
 
 const SCALE = Number(process.env['ROBOSIM_PERF_SCALE'] ?? 1);
@@ -233,6 +236,78 @@ function runSliceMs(source: Parameters<typeof buildRun>[0], energy: boolean, sli
   return timeMs(() => run.circuit.sim.run(slices)) / slices;
 }
 
+function seekWindow(id: ScenarioId) {
+  const { project, firmware } = builtinSource(id);
+  const { successConditions: _, ...document } = project;
+  let clock = 0;
+  const capture: number[] = [];
+  let largestBytes = 0;
+  let retainedBytes = 0;
+  const received = {
+    timeline: null as Extract<WorkerToMain, { type: 'timeline' }> | null,
+    seek: null as Extract<WorkerToMain, { type: 'seeked' }> | null,
+    error: null as string | null,
+  };
+  const host = new SimHost(
+    (message) => {
+      if (message.type === 'timeline') received.timeline = message;
+      if (message.type === 'seeked') received.seek = message;
+      if (message.type === 'error') received.error = message.message;
+    },
+    () => clock,
+    {
+      shared: false,
+      checkpointProfile: {
+        now: () => performance.now(),
+        record: (ms, bytes, retained) => {
+          capture.push(ms);
+          largestBytes = Math.max(largestBytes, bytes);
+          retainedBytes = Math.max(retainedBytes, retained);
+        },
+      },
+    },
+  );
+  host.handle({ type: 'load', project: document, firmware });
+  host.handle({ type: 'control', action: 'run' });
+  for (clock = 16; clock <= 60_000; clock += 16) host.tick();
+  host.handle({ type: 'control', action: 'pause' });
+  if (received.error) throw new Error(received.error);
+  const keyframes = received.timeline?.keyframes ?? [];
+  if (!keyframes.length) throw new Error(`${id}: no checkpoints in the reference run`);
+  const points = [0, ...keyframes, 60_000];
+  const worstGaps = points
+    .slice(1)
+    .map((to, i) => ({ to, gap: to - (points[i] ?? 0) }))
+    .sort((a, b) => b.gap - a.gap)
+    .slice(0, 8);
+  const targets = new Set([
+    ...worstGaps.map(({ to }) => to - 1),
+    ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => n * 7500 - 1),
+  ]);
+  const samples = [...targets].map((slice) => {
+    received.seek = null;
+    const elapsed = timeMs(() => {
+      host.handle({ type: 'seek', slice });
+      for (let i = 0; i < 40 && !received.seek && !received.error; i++) host.tick();
+    });
+    const reply = received.seek as Extract<WorkerToMain, { type: 'seeked' }> | null;
+    if (received.error || reply?.slice !== slice)
+      throw new Error(`${id}: exact seek failed at ${slice}: ${received.error ?? 'no exact frame'}`);
+    if (keyframes.some((kf) => kf <= slice) && reply.via !== 'keyframe')
+      throw new Error(`${id}: unexpectedly replayed from zero at ${slice}`);
+    host.handle({ type: 'seekLive' });
+    return elapsed;
+  });
+  return {
+    worstMs: Math.max(...samples),
+    worstGap: worstGaps[0]?.gap ?? 0,
+    count: keyframes.length,
+    captureMs: median(capture),
+    largestBytes,
+    retainedBytes,
+  };
+}
+
 const big = twoHundredParts();
 const reactive50 = fiftyReactiveParts();
 const bigRun = buildRun(big);
@@ -357,5 +432,20 @@ for (const b of budgets) {
   const ok = value < limit;
   failed ||= !ok;
   console.warn(`${ok ? 'ok  ' : 'FAIL'} ${b.name}: ${value.toFixed(3)} (budget ${limit.toFixed(3)})`);
+}
+for (const id of ['blink', 'mosfet-ramp', 'sumo-bot'] satisfies ScenarioId[]) {
+  const result = seekWindow(id);
+  const seekOk = result.worstMs < 300;
+  const captureOk = result.captureMs <= 2 * SCALE;
+  const capOk = result.retainedBytes <= KEYFRAME_BUDGET_BYTES;
+  const ok = seekOk && captureOk && capOk;
+  failed ||= !ok;
+  console.warn(
+    `${ok ? 'ok  ' : 'FAIL'} IT-9 ${id}, seek across the full 60 s: ` +
+      `${result.worstMs.toFixed(2)} ms worst seek, ${result.worstGap} slices worst retained gap, ` +
+      `${result.count} checkpoints; median capture ${result.captureMs.toFixed(2)} ms, ` +
+      `${(result.largestBytes / 1024).toFixed(1)} KiB largest checkpoint, ` +
+      `${(result.retainedBytes / 1024 ** 2).toFixed(1)} MiB retained`,
+  );
 }
 process.exitCode = failed ? 1 : 0;

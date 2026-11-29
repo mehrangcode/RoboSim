@@ -49,8 +49,10 @@ export function useRun({
   );
 
   /** Watches the project: an edit while live stops the run (state derived during render). */
-  const watch = (doc: ProjectDocument) => {
-    if (phase === 'live' && loaded && runKey(doc) !== loaded.key) stop(true);
+  const watch = (doc: ProjectDocument, beforeStop?: () => void) => {
+    if (phase !== 'live' || !loaded || runKey(doc) === loaded.key) return;
+    beforeStop?.();
+    stop(true);
   };
 
   const start = async (doc: ProjectDocument, running: boolean) => {

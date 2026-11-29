@@ -1,7 +1,7 @@
 import { validateManifest } from '@robosim/sim-core';
 import { TestArena, bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { definition, manifest, type Tcrt5000State } from './index.js';
+import { definition, manifest, type Tcrt5000, type Tcrt5000State } from './index.js';
 
 function rig(world?: TestArena) {
   return bench({
@@ -58,6 +58,22 @@ describe('sensor.tcrt5000', () => {
     const b = bench({ parts: { ir: { def: definition } } });
     b.run(0.005);
     expect(b.state<Tcrt5000State>('ir')).toMatchObject({ d0: 0, a0V: 0, indicator: false });
+  });
+
+  it('snapshots without walking its ModelContext, and restores in place', () => {
+    // The adapter omits `ctx`; a bare capture of a live model would refuse its class instance.
+    const source = rig();
+    source.run(0.005);
+    const snap = (source.models['ir'] as Tcrt5000).snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+
+    const target = rig();
+    target.run(0.005);
+    target.input('ir', 'surface', 0);
+    target.run(0.005);
+    const model = target.models['ir'] as Tcrt5000;
+    model.restoreState(snap);
+    expect(target.state<Tcrt5000State>('ir')).toMatchObject({ d0: 0, reflectance: 1 });
   });
 
   it('noise is seeded: identical runs give identical readings', () => {

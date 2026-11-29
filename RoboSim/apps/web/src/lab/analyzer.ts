@@ -1,4 +1,4 @@
-import type { PinTrace } from '@robosim/sim-runtime/client';
+import type { PinCapture, PinTrace } from '@robosim/sim-runtime/client';
 
 /** Index of the last edge at or before `cycle` (−1 when the cycle precedes every edge). */
 export function edgeIndexAt(trace: PinTrace, cycle: number): number {
@@ -13,6 +13,26 @@ export function edgeIndexAt(trace: PinTrace, cycle: number): number {
     } else hi = mid - 1;
   }
   return found;
+}
+
+export function captureThrough(capture: PinCapture, slice: number) {
+  const until = Math.round((slice * capture.clockHz) / 1000);
+  if (until < capture.startCycle) return null;
+  if (until >= capture.until) return capture;
+  const traces = capture.traces.map((trace) => {
+    const count = edgeIndexAt(trace, until) + 1;
+    return { ...trace, cycles: trace.cycles.slice(0, count), levels: trace.levels.slice(0, count) };
+  });
+  return {
+    startCycle: capture.startCycle,
+    clockHz: capture.clockHz,
+    version: capture.version,
+    traces,
+    until,
+    full: false,
+    seconds: (cycle: number) => capture.seconds(cycle),
+    edgeCount: traces.reduce((n, trace) => n + trace.cycles.length, 0),
+  };
 }
 
 export function levelAt(trace: PinTrace, cycle: number): 0 | 1 {

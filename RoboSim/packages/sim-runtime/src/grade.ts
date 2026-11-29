@@ -87,7 +87,10 @@ export class EngineVersionMismatchError extends Error {
  * slice by slice, stopping on the decisive slice exactly as the live pacer does (`stopWhen`).
  * DOM- and Node-free: the grader service and the Lab's verify worker share it.
  */
-export function grade(job: GradeJob): GradeResult {
+export function grade(
+  job: GradeJob,
+  checkpoint?: (run: HeadlessRun) => HeadlessRun | undefined,
+): GradeResult {
   const { log, maxSimSeconds } = job;
   if (log.engineVersion !== ENGINE_VERSION)
     throw new EngineVersionMismatchError(log.engineVersion, ENGINE_VERSION);
@@ -96,23 +99,24 @@ export function grade(job: GradeJob): GradeResult {
   const maxSlices = Math.round(maxSimSeconds * 1000);
 
   // Built-in ids are display hints only: the grader runs the document and firmware it was given.
-  const run = new HeadlessRun({ project: log.project, firmware: log.firmware }, log.seed, log.entries);
-  const s = run.scenario;
-  const sim = s.circuit.sim;
+  let run = new HeadlessRun({ project: log.project, firmware: log.firmware }, log.seed, log.entries);
+  let s = run.scenario;
+  let sim = s.circuit.sim;
 
   const serial: { slice: number; text: string }[] = [];
   let pendingSerial = '';
   let serialChars = 0;
   let serialTruncated = false;
   const utf8 = new TextDecoder();
-  sim.mcu?.uart(0).onData((bytes) => {
+  const onSerial = (bytes: Uint8Array) => {
     if (serialTruncated) return;
     const text = utf8.decode(bytes, { stream: true });
     const room = MAX_SERIAL_CHARS - serialChars;
     pendingSerial += text.length > room ? text.slice(0, room) : text;
     serialChars += Math.min(text.length, room);
     serialTruncated = text.length > room;
-  });
+  };
+  let detachSerial = sim.mcu?.uart(0).onData(onSerial);
 
   const sample = (): TraceSample => {
     const parts: Record<string, unknown> = {};
@@ -128,8 +132,7 @@ export function grade(job: GradeJob): GradeResult {
 
   const samples: TraceSample[] = [sample()];
   const findings: (FindingView & { slice: number })[] = [];
-  const challenge = s.challenge;
-  while (sim.slice < maxSlices && !challenge?.isDecided) {
+  while (sim.slice < maxSlices && !s.challenge?.isDecided) {
     run.runTo(sim.slice + 1);
     if (pendingSerial) {
       serial.push({ slice: sim.slice, text: pendingSerial });
@@ -141,11 +144,22 @@ export function grade(job: GradeJob): GradeResult {
       if (f) findings.push({ slice: sim.slice, ...findingView(f) });
     }
     if (sim.slice % TRACE_INTERVAL_SLICES === 0) samples.push(sample());
+    const restored = checkpoint?.(run);
+    if (restored) {
+      if (restored.scenario.circuit.sim.slice !== sim.slice)
+        throw new Error('Grade checkpoint changed the slice');
+      detachSerial?.();
+      run = restored;
+      s = run.scenario;
+      sim = s.circuit.sim;
+      detachSerial = sim.mcu?.uart(0).onData(onSerial);
+    }
   }
+  detachSerial?.();
   const final = samples.at(-1)?.slice === sim.slice ? (samples.at(-1) as TraceSample) : sample();
   if (final !== samples.at(-1)) samples.push(final);
 
-  const view = challenge ? challengeView(challenge.result(), s.arena) : null;
+  const view = s.challenge ? challengeView(s.challenge.result(), s.arena) : null;
   return {
     engineVersion: ENGINE_VERSION,
     seed: log.seed,

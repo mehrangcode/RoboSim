@@ -148,4 +148,92 @@ export class ChallengeTracker implements SliceObserver {
         : null,
     };
   }
+
+  /**
+   * In-worker checkpoint state (IT-9, ADR-027): plain data only — no functions, no live object
+   * references. The `last` TickState's closures are never captured: `result()` and the metrics read
+   * only its scalar simTime/collisions/onLineRatio fields, so those are what is saved; restore
+   * rebuilds the full state over fresh callbacks bound to the restored tracker's own sim and world.
+   * Capture is a pure read (deep copies) and a snapshot can seed any number of isolated restores.
+   */
+  snapshotState(): unknown {
+    return {
+      serial: this.serial,
+      serialVersion: this.serialVersion,
+      samples: this.samples,
+      onLineSamples: this.onLineSamples,
+      last: this.last
+        ? {
+            simTime: this.last.simTime,
+            collisions: this.last.collisions,
+            onLineRatio: this.last.onLineRatio,
+          }
+        : null,
+      decided: this.decided ? cloneData(this.decided) : null,
+      tree: this.tree.snapshotState(),
+    };
+  }
+
+  restoreState(state: unknown): void {
+    const s = asRecord(state, 'ChallengeTracker');
+    if (typeof s['serial'] !== 'string') throw new TypeError('ChallengeTracker: corrupt serial state');
+    for (const key of ['serialVersion', 'samples', 'onLineSamples'] as const) {
+      if (typeof s[key] !== 'number') throw new TypeError(`ChallengeTracker: corrupt ${key} state`);
+    }
+    const last = s['last'];
+    if (
+      last !== null &&
+      (typeof last !== 'object' ||
+        Array.isArray(last) ||
+        typeof (last as Record<string, unknown>)['simTime'] !== 'number' ||
+        typeof (last as Record<string, unknown>)['collisions'] !== 'number' ||
+        typeof (last as Record<string, unknown>)['onLineRatio'] !== 'number')
+    ) {
+      throw new TypeError('ChallengeTracker: corrupt last state');
+    }
+    const decided = s['decided'];
+    if (decided !== null && (typeof decided !== 'object' || Array.isArray(decided))) {
+      throw new TypeError('ChallengeTracker: corrupt decided state');
+    }
+    if (!Object.hasOwn(s, 'tree')) throw new TypeError('ChallengeTracker: corrupt tree state');
+    // Everything validated: apply in place. Order matters — `last` is rebuilt over the restored latches.
+    this.serial = s['serial'] as string;
+    this.serialVersion = s['serialVersion'] as number;
+    this.samples = s['samples'] as number;
+    this.onLineSamples = s['onLineSamples'] as number;
+    this.tree.restoreState(s['tree']);
+    if (last === null) this.last = null;
+    else {
+      const saved = last as { simTime: number; collisions: number; onLineRatio: number };
+      this.last = {
+        ...this.tick(saved.simTime, false),
+        collisions: saved.collisions,
+        onLineRatio: saved.onLineRatio,
+      };
+    }
+    this.decided = decided === null ? null : (cloneData(decided) as ChallengeResult);
+  }
+}
+
+/** Deep copy of plain checkpoint data; refuses anything that is not data (no functions, no class instances). */
+function cloneData<T>(value: T): T {
+  if (typeof value === 'function') throw new TypeError('checkpoint state must not hold functions');
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((entry) => cloneData(entry)) as T;
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError('checkpoint state must be plain data');
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    copy[key] = cloneData(entry);
+  }
+  return copy as T;
+}
+
+function asRecord(state: unknown, what: string): Record<string, unknown> {
+  if (typeof state !== 'object' || state === null || Array.isArray(state)) {
+    throw new TypeError(`${what}: corrupt checkpoint state`);
+  }
+  return state as Record<string, unknown>;
 }

@@ -59,15 +59,24 @@ export function applyInput(scenario: Scenario, entry: InputLogEntry): void {
 export class InputLogger implements SliceObserver {
   private readonly log: InputLogEntry[];
   private next = 0;
+  /** Set by an explicit fork (IT-9): the slice the run branches at and the parent run's end. */
+  forkOf: { readonly slice: number; readonly parentEndSlice: number } | null = null;
 
+  /**
+   * @param applied Inputs already baked into the scenario's state (IT-9 checkpoint restore). With a
+   * cursor the constructor applies nothing: the checkpoint already contains entries before it, and
+   * due entries after it are consumed by {@link restoreCursor} once the state is in place.
+   */
   constructor(
     private readonly scenario: Scenario,
     replay: readonly InputLogEntry[] = [],
+    applied = 0,
   ) {
     const issues = replayIssues(scenario, replay);
     if (issues.length > 0) throw new InputLogError(issues);
     this.log = [...replay];
-    this.applyDue(scenario.circuit.sim.slice);
+    this.next = applied;
+    if (applied === 0) this.applyDue(scenario.circuit.sim.slice);
   }
 
   /** Every input of the run so far, plus replayed inputs still to come, in slice order. */
@@ -75,9 +84,40 @@ export class InputLogger implements SliceObserver {
     return this.log;
   }
 
+  /** Count of log entries already applied (a checkpoint's logger cursor, IT-9). */
+  get cursor(): number {
+    return this.next;
+  }
+
   /** Replayed inputs not yet applied. */
   get pending(): number {
     return this.log.length - this.next;
+  }
+
+  /**
+   * Sets the applied index after a checkpoint restore, then applies every entry whose slice is due
+   * at the scenario's present slice — exactly once, at the same point in the loop a straight replay
+   * applies them (after the slice's observers). Entries at the checkpoint slice recorded after the
+   * capture are consumed here, including when the seek target equals the checkpoint slice (IT-9).
+   */
+  restoreCursor(cursor: number): void {
+    if (!Number.isInteger(cursor) || cursor < 0 || cursor > this.log.length)
+      throw new RangeError(`Cursor ${cursor} is outside 0..${this.log.length}`);
+    this.next = cursor;
+    this.applyDue(this.scenario.circuit.sim.slice);
+  }
+
+  /**
+   * Explicit fork (IT-9): drops every entry after `slice`; entries at `slice` itself were already
+   * applied where the fork resumes, so they are kept. Recorded as informational `forkOf` metadata —
+   * replay ignores it because a forked run replays bit-identically from slice 0.
+   */
+  truncateAfter(slice: number, parentEndSlice: number): void {
+    let end = this.log.length;
+    while (end > 0 && (this.log[end - 1]?.slice ?? 0) > slice) end--;
+    this.log.length = end;
+    this.next = Math.min(this.next, end);
+    this.forkOf = { slice, parentEndSlice };
   }
 
   /**

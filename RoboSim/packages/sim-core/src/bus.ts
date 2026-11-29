@@ -11,6 +11,8 @@ import type {
   SourceHandle,
 } from './contracts.js';
 
+import { captureFields, restoreFields } from './state.js';
+
 export interface McuPinBinding {
   readonly pin: PinId;
   readonly net: NetId;
@@ -49,6 +51,14 @@ export class McuBus {
     private readonly pins: readonly McuPinBinding[],
     private readonly electrical: PinElectrical,
   ) {}
+
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['core', 'pins', 'electrical']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
+  }
 
   /** Copies pin outputs from the core; returns true when the circuit needs re-solving. */
   readOutputs(): boolean {

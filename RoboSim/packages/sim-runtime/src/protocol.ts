@@ -149,6 +149,11 @@ export interface InputLog {
   readonly entries: readonly InputLogEntry[];
   /** Slice the run had reached when the log was exported (a verified run can stop there). */
   readonly endSlice?: number;
+  /**
+   * Set on an explicit IT-9 fork (the run was resumed from a past slice). Informational: a replay
+   * ignores it and replays from slice 0, because the restore was exact.
+   */
+  readonly forkOf?: { readonly slice: number; readonly parentEndSlice: number };
 }
 
 export type MainToWorker =
@@ -175,6 +180,21 @@ export type MainToWorker =
   | { readonly type: 'serial'; readonly text: string }
   /** Asks for the input log of the current run (answered with `inputLog`). */
   | { readonly type: 'exportLog' }
+  /**
+   * Time travel (IT-9, TD §18.9): views the exact state at `slice` of the current run. The live run
+   * is parked untouched (a running one pauses first) and a separate restored scenario steps to the
+   * slice cooperatively, posting `progress` with `task: 'seek'`; answered with `seeked` and an exact
+   * frame. A newer seek, `seekLive`, `fork`, `load` or any `control` supersedes and cancels it.
+   */
+  | { readonly type: 'seek'; readonly slice: number }
+  /** Back to the end of the original (parked) run; instant, never forks. */
+  | { readonly type: 'seekLive' }
+  /**
+   * Resume from here: the viewed state becomes the live run, truncating the input log, keyframes and
+   * view buffers after the viewed slice. Instruments re-subscribe as on `load`; the forked run
+   * resumes pacing immediately (US-SIM-13 AC3). Ignored while no exact view is active.
+   */
+  | { readonly type: 'fork' }
   /**
    * Logic analyzer (FR-SIM-08): records these MCU pins from now on, also after a reset, until
    * `pins: null`. Answered with `edges` messages; view only, so it is not part of the input log.
@@ -372,7 +392,7 @@ export interface PinView {
 /** The part of a {@link Frame} carried by binary snapshots. */
 export type HotFrame = Pick<
   Frame,
-  'seq' | 'simTime' | 'rtf' | 'running' | 'parts' | 'pins' | 'robot' | 'obstacles' | 'challenge'
+  'seq' | 'simTime' | 'rtf' | 'running' | 'parts' | 'pins' | 'robot' | 'obstacles' | 'challenge' | 'view'
 >;
 
 /** What the UI renders: the latest snapshot merged with the state carried by events. */
@@ -382,6 +402,12 @@ export interface Frame {
   /** Simulated seconds per wall second over the last frame interval. */
   readonly rtf: number;
   readonly running: boolean;
+  /**
+   * Seek generation when the frame comes from an IT-9 past view; absent for live frames. A frame
+   * whose tag does not match the client's mode is stale and must be dropped (transport coalescing
+   * can deliver it after a newer seek, `seekLive` or `fork`).
+   */
+  readonly view?: number;
   readonly parts: Readonly<Record<string, unknown>>;
   readonly pins: Readonly<Record<string, PinView>>;
   readonly robot?: {
@@ -513,8 +539,37 @@ export type WorkerToMain =
    * damage record, before the `damaged` event of the same frame.
    */
   | ({ readonly type: 'postmortem' } & PostMortem)
-  /** Fast-forward of a `load` with `fastForwardTo`: `done` of `total` slices; `done === total` ends it. */
-  | { readonly type: 'progress'; readonly done: number; readonly total: number; readonly cancelled?: true }
+  /**
+   * `done` of `total` slices of a cooperative long-running task; `done === total` ends it. `task`
+   * names what is running: `fastForward` for IT-8 replay, `seek` for IT-9. Without `task` it is a
+   * fast-forward (IT-8 compatibility).
+   */
+  | {
+      readonly type: 'progress';
+      readonly done: number;
+      readonly total: number;
+      readonly cancelled?: true;
+      readonly task?: 'fastForward' | 'seek';
+    }
+  /** An exact view reached its slice: the host publishes exact frames from the restored scenario now. */
+  | {
+      readonly type: 'seeked';
+      readonly slice: number;
+      readonly exact: true;
+      readonly via: 'keyframe' | 'replay';
+      /** Wall time the seek took (ms). */
+      readonly ms: number;
+      /** View generation the exact frames carry in their `view` tag (stale-frame guard). */
+      readonly generation: number;
+    }
+  /** Timeline slider ticks: the parked live end and the keyframe slices of the run. */
+  | { readonly type: 'timeline'; readonly endSlice: number; readonly keyframes: readonly number[] }
+  | ({ readonly type: 'viewState'; readonly generation: number } & Pick<
+      Frame,
+      'findings' | 'faults' | 'damaged'
+    >)
+  /** The run is live again (IT-9): forked means the input log and histories were truncated at `slice`. */
+  | { readonly type: 'live'; readonly slice: number; readonly forked?: true }
   | { readonly type: 'error'; readonly message: string };
 
 /** {@link import('@robosim/sim-core').DamageRecord} as plain data (the finding as a view). */

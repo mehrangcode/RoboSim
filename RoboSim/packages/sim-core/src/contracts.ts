@@ -3,6 +3,8 @@
  * Everything here must stay structured-clone-able and free of DOM / Node APIs.
  */
 
+import type { Restorable } from './state.js';
+
 export type Level = 0 | 1;
 
 /** Board-scoped pin identifier, e.g. 'D13', 'A0'. */
@@ -75,7 +77,9 @@ export interface BusPins {
   readonly sck: PinId;
 }
 
-export interface McuCore {
+export interface McuCore extends Partial<Restorable> {
+  /** Whether this slice boundary has no opaque pending work that prevents exact restoration. */
+  canSnapshot?(): boolean;
   readonly clockHz: number;
   /** Monotonically increasing CPU cycle count. */
   readonly cycle: number;
@@ -197,7 +201,7 @@ export interface ComponentPose {
   readonly heightMm: number;
 }
 
-export interface WorldModel {
+export interface WorldModel extends Partial<Restorable> {
   /** Fixed-step physics. */
   step(dt: number): void;
   /** Nearest obstacle hit along a unit direction, within maxDist metres. */
@@ -469,7 +473,7 @@ export interface ComponentIO {
   invalidate(): void;
 }
 
-export interface ComponentModel<Props = unknown, State = unknown> {
+export interface ComponentModel<Props = unknown, State = unknown> extends Partial<Restorable> {
   /** Manifest id, e.g. 'driver.l298n'. */
   readonly type: string;
   init(ctx: ModelContext, props: Props): void;

@@ -355,6 +355,413 @@ export const ZERO_SOLUTION: MnaSolution = new Solution(
   new Float64Array(0),
 );
 
+// ---------------------------------------------------------------------------
+// Checkpoints (IT-9, ADR-027): explicit typed records, no functions. Capture is
+// a pure read; restore writes into the freshly built objects so closures and
+// shared references stay valid. Keyframes never leave the worker, but the
+// records stay JSON-shaped so `stateHash` can hash them.
+// ---------------------------------------------------------------------------
+
+function checkpointFail(path: string, expected: string): never {
+  throw new TypeError(`Invalid MNA checkpoint: ${path} must be ${expected}`);
+}
+
+function asObject(v: unknown, path: string): Record<string, unknown> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) checkpointFail(path, 'an object');
+  return v as Record<string, unknown>;
+}
+
+function asArray(v: unknown, path: string): unknown[] {
+  if (!Array.isArray(v)) checkpointFail(path, 'an array');
+  return v;
+}
+
+function asNumber(v: unknown, path: string): number {
+  if (typeof v !== 'number') checkpointFail(path, 'a number');
+  return v;
+}
+
+function asBoolean(v: unknown, path: string): boolean {
+  if (typeof v !== 'boolean') checkpointFail(path, 'a boolean');
+  return v;
+}
+
+function asString(v: unknown, path: string): string {
+  if (typeof v !== 'string') checkpointFail(path, 'a string');
+  return v;
+}
+
+function asNumbers(v: unknown, path: string): number[] {
+  return asArray(v, path).map((x, i) => asNumber(x, `${path}[${i}]`));
+}
+
+function asTransistorRegion(v: unknown, path: string): TransistorRegion {
+  const s = asString(v, path);
+  if (s !== 'cutoff' && s !== 'active' && s !== 'saturation' && s !== 'linear')
+    checkpointFail(path, 'a transistor region');
+  return s;
+}
+
+/** Serialised {@link Solution}: the raw result arrays of one linear solve. */
+export interface SolutionEntryPlain {
+  readonly kind: 'solution';
+  readonly converged: boolean;
+  readonly volts: readonly number[];
+  readonly sources: readonly number[];
+  readonly diodes: readonly number[];
+  readonly devices: {
+    readonly main: readonly number[];
+    readonly control: readonly number[];
+    readonly power: readonly number[];
+    readonly regions: readonly TransistorRegion[];
+  };
+}
+
+/**
+ * Serialised {@link AveragedSolution}: `base` and the parts' `solution` are indices into the
+ * snapshot's `entries`, so solutions shared between phases stay one object after restore.
+ */
+export interface SolutionEntryAveraged {
+  readonly kind: 'averaged';
+  readonly base: number;
+  readonly parts: readonly { readonly solution: number; readonly duty: number }[];
+}
+
+/** Serialised {@link WeightedSolution}: the unnormalised sums, so accumulation can continue exactly. */
+export interface SolutionEntryWeighted {
+  readonly kind: 'weighted';
+  readonly shape: SolutionShape;
+  readonly volts: readonly number[];
+  readonly sources: readonly number[];
+  readonly diodes: readonly number[];
+  readonly main: readonly number[];
+  readonly control: readonly number[];
+  readonly power: readonly number[];
+  readonly regions: readonly TransistorRegion[];
+  readonly weight: number;
+  readonly converged: boolean;
+}
+
+export type SolutionEntry = SolutionEntryPlain | SolutionEntryAveraged | SolutionEntryWeighted;
+
+/**
+ * Serialised solution graph (ADR-027): every distinct solution exactly once in `entries`, indexed
+ * by position; `root` is the top-level solution. Aliases are preserved because shared sub-solutions
+ * (a PWM phase reused as another part's base) serialise to one entry.
+ */
+export interface SolutionSnapshot {
+  readonly kind: 'mna-solutions';
+  readonly entries: readonly SolutionEntry[];
+  readonly root: number;
+}
+
+// Mirrors of the classes' private fields, used only inside this module; the round-trip tests keep
+// them honest. TypeScript-private compiles to plain properties, and these casts never leave the file.
+interface SolutionFields {
+  readonly converged: boolean;
+  readonly volts: Float64Array;
+  readonly sources: Float64Array;
+  readonly diodes: Float64Array;
+  readonly devices: TransistorResults;
+}
+interface AveragedFields {
+  readonly base: MnaSolution;
+  readonly parts: readonly { readonly solution: MnaSolution; readonly duty: number }[];
+}
+interface WeightedFields {
+  readonly volts: Float64Array;
+  readonly sources: Float64Array;
+  readonly diodes: Float64Array;
+  readonly main: Float64Array;
+  readonly control: Float64Array;
+  readonly power: Float64Array;
+  regions: TransistorRegion[];
+  weight: number;
+  allConverged: boolean;
+}
+
+function solutionEntryOf(s: MnaSolution, intern: (x: MnaSolution) => number): SolutionEntry {
+  if (s instanceof Solution) {
+    const f = s as unknown as SolutionFields;
+    return {
+      kind: 'solution',
+      converged: f.converged,
+      volts: Array.from(f.volts),
+      sources: Array.from(f.sources),
+      diodes: Array.from(f.diodes),
+      devices: {
+        main: Array.from(f.devices.main),
+        control: Array.from(f.devices.control),
+        power: Array.from(f.devices.power),
+        regions: [...f.devices.regions],
+      },
+    };
+  }
+  if (s instanceof AveragedSolution) {
+    const f = s as unknown as AveragedFields;
+    return {
+      kind: 'averaged',
+      base: intern(f.base),
+      parts: f.parts.map((p) => ({ solution: intern(p.solution), duty: p.duty })),
+    };
+  }
+  if (s instanceof WeightedSolution) {
+    const f = s as unknown as WeightedFields;
+    return {
+      kind: 'weighted',
+      shape: { ...s.shape },
+      volts: Array.from(f.volts),
+      sources: Array.from(f.sources),
+      diodes: Array.from(f.diodes),
+      main: Array.from(f.main),
+      control: Array.from(f.control),
+      power: Array.from(f.power),
+      regions: [...f.regions],
+      weight: f.weight,
+      converged: f.allConverged,
+    };
+  }
+  // Like the generic state walker, a foreign implementation is a refusal, never a partial capture.
+  throw new TypeError('snapshotSolution only supports solutions produced by MnaCircuit');
+}
+
+/**
+ * Serialises a solution produced by {@link MnaCircuit} (direct, PWM-averaged or time-weighted,
+ * including {@link ZERO_SOLUTION}) into an explicit typed record without functions (ADR-027).
+ */
+export function snapshotSolution(s: MnaSolution): unknown {
+  const ids = new Map<MnaSolution, number>();
+  const entries: SolutionEntry[] = [];
+  const intern = (sol: MnaSolution): number => {
+    const seen = ids.get(sol);
+    if (seen !== undefined) return seen;
+    const id = ids.size;
+    ids.set(sol, id);
+    entries[id] = solutionEntryOf(sol, intern);
+    return id;
+  };
+  const snapshot: SolutionSnapshot = { kind: 'mna-solutions', entries, root: intern(s) };
+  return snapshot;
+}
+
+function asSolutionShape(v: unknown, path: string): SolutionShape {
+  const o = asObject(v, path);
+  return {
+    nets: asNumber(o['nets'], `${path}.nets`),
+    sources: asNumber(o['sources'], `${path}.sources`),
+    diodes: asNumber(o['diodes'], `${path}.diodes`),
+    transistors: asNumber(o['transistors'], `${path}.transistors`),
+  };
+}
+
+function asSolutionEntry(v: unknown, path: string): SolutionEntry {
+  const o = asObject(v, path);
+  const kind = asString(o['kind'], `${path}.kind`);
+  if (kind === 'solution') {
+    const dev = asObject(o['devices'], `${path}.devices`);
+    return {
+      kind,
+      converged: asBoolean(o['converged'], `${path}.converged`),
+      volts: asNumbers(o['volts'], `${path}.volts`),
+      sources: asNumbers(o['sources'], `${path}.sources`),
+      diodes: asNumbers(o['diodes'], `${path}.diodes`),
+      devices: {
+        main: asNumbers(dev['main'], `${path}.devices.main`),
+        control: asNumbers(dev['control'], `${path}.devices.control`),
+        power: asNumbers(dev['power'], `${path}.devices.power`),
+        regions: asArray(dev['regions'], `${path}.devices.regions`).map((r, i) =>
+          asTransistorRegion(r, `${path}.devices.regions[${i}]`),
+        ),
+      },
+    };
+  }
+  if (kind === 'averaged') {
+    return {
+      kind,
+      base: asNumber(o['base'], `${path}.base`),
+      parts: asArray(o['parts'], `${path}.parts`).map((p, i) => {
+        const part = asObject(p, `${path}.parts[${i}]`);
+        return {
+          solution: asNumber(part['solution'], `${path}.parts[${i}].solution`),
+          duty: asNumber(part['duty'], `${path}.parts[${i}].duty`),
+        };
+      }),
+    };
+  }
+  if (kind === 'weighted') {
+    return {
+      kind,
+      shape: asSolutionShape(o['shape'], `${path}.shape`),
+      volts: asNumbers(o['volts'], `${path}.volts`),
+      sources: asNumbers(o['sources'], `${path}.sources`),
+      diodes: asNumbers(o['diodes'], `${path}.diodes`),
+      main: asNumbers(o['main'], `${path}.main`),
+      control: asNumbers(o['control'], `${path}.control`),
+      power: asNumbers(o['power'], `${path}.power`),
+      regions: asArray(o['regions'], `${path}.regions`).map((r, i) =>
+        asTransistorRegion(r, `${path}.regions[${i}]`),
+      ),
+      weight: asNumber(o['weight'], `${path}.weight`),
+      converged: asBoolean(o['converged'], `${path}.converged`),
+    };
+  }
+  return checkpointFail(`${path}.kind`, '"solution", "averaged" or "weighted"');
+}
+
+function buildSolutionEntry(
+  e: SolutionEntry,
+  build: (index: number) => MnaSolution,
+  path: string,
+): MnaSolution {
+  if (e.kind === 'solution')
+    return new Solution(
+      e.converged,
+      Float64Array.from(e.volts),
+      Float64Array.from(e.sources),
+      Float64Array.from(e.diodes),
+      {
+        main: Float64Array.from(e.devices.main),
+        control: Float64Array.from(e.devices.control),
+        power: Float64Array.from(e.devices.power),
+        regions: [...e.devices.regions],
+      },
+    );
+  if (e.kind === 'averaged')
+    return new AveragedSolution(
+      build(e.base),
+      e.parts.map((p) => ({ solution: build(p.solution), duty: p.duty })),
+    );
+  const w = new WeightedSolution(e.shape);
+  const f = w as unknown as WeightedFields;
+  const arrays: readonly [Float64Array, readonly number[], string][] = [
+    [f.volts, e.volts, 'volts'],
+    [f.sources, e.sources, 'sources'],
+    [f.diodes, e.diodes, 'diodes'],
+    [f.main, e.main, 'main'],
+    [f.control, e.control, 'control'],
+    [f.power, e.power, 'power'],
+  ];
+  for (const [target, values, name] of arrays) {
+    if (target.length !== values.length)
+      checkpointFail(`${path}.${name}`, `${target.length} numbers for this shape`);
+    target.set(values);
+  }
+  if (e.regions.length !== e.shape.transistors)
+    checkpointFail(`${path}.regions`, `${e.shape.transistors} entries for this shape`);
+  f.regions = [...e.regions];
+  f.weight = e.weight;
+  f.allConverged = e.converged;
+  return w;
+}
+
+/** Restores a solution serialised by {@link snapshotSolution}; throws TypeError on any other input. */
+export function restoreSolution(state: unknown): MnaSolution {
+  const o = asObject(state, 'solution');
+  if (asString(o['kind'], 'solution.kind') !== 'mna-solutions')
+    checkpointFail('solution.kind', '"mna-solutions"');
+  const entries = asArray(o['entries'], 'solution.entries').map((e, i) =>
+    asSolutionEntry(e, `solution.entries[${i}]`),
+  );
+  const root = asNumber(o['root'], 'solution.root');
+  if (!Number.isInteger(root) || root < 0 || root >= entries.length)
+    checkpointFail('solution.root', `an entry index in 0..${entries.length - 1}`);
+  const built: (MnaSolution | undefined)[] = new Array(entries.length);
+  const building = new Set<number>();
+  const build = (index: number): MnaSolution => {
+    const done = built[index];
+    if (done) return done;
+    const e = entries[index];
+    if (!e || building.has(index)) checkpointFail('solution.entries', 'an acyclic index graph');
+    building.add(index);
+    const s = buildSolutionEntry(e as SolutionEntry, build, `solution.entries[${index}]`);
+    building.delete(index);
+    built[index] = s;
+    return s;
+  };
+  return build(root);
+}
+
+/**
+ * Serialised reactive branch parameters. The element's {@link ReactiveState} belongs to the part
+ * that stamped it, so the checkpoint stores only `ref`, the key the owner walker captured it under
+ * (ADR-027); restore rebinds the reference and never copies the values here.
+ */
+export interface ReactiveRefC {
+  readonly kind: 'C';
+  readonly farads: number;
+  readonly esr: number;
+  readonly ref: string;
+}
+export interface ReactiveRefL {
+  readonly kind: 'L';
+  readonly henries: number;
+  readonly r: number;
+  readonly emf: number;
+  readonly ref: string;
+}
+
+/** Serialised stamp lists, warm start and owner segments of {@link MnaCircuit} (IT-9, ADR-027). */
+export interface MnaCircuitState {
+  readonly kind: 'mna-circuit';
+  readonly version: 1;
+  readonly netCount: number;
+  readonly conductances: readonly { readonly a: NetId; readonly b: NetId; readonly g: number }[];
+  readonly currents: readonly { readonly from: NetId; readonly to: NetId; readonly amps: number }[];
+  readonly sources: readonly {
+    readonly pos: NetId;
+    readonly neg: NetId;
+    readonly volts: number;
+    readonly r: number;
+    readonly returnNet: NetId;
+    readonly control: { readonly pos: NetId; readonly neg: NetId; readonly ratio: number } | null;
+    readonly reactive: ReactiveRefC | ReactiveRefL | null;
+  }[];
+  readonly diodes: readonly {
+    readonly anode: NetId;
+    readonly cathode: NetId;
+    readonly vf: number;
+    readonly rs: number;
+  }[];
+  readonly devices: readonly (
+    | {
+        readonly kind: 'bjt';
+        readonly polarity: 'npn' | 'pnp';
+        readonly beta: number;
+        readonly vbe: number;
+        readonly rb: number;
+        readonly vceSat: number;
+        readonly rceSat: number;
+        readonly c: NetId;
+        readonly b: NetId;
+        readonly e: NetId;
+      }
+    | {
+        readonly kind: 'mosfet';
+        readonly polarity: 'n' | 'p';
+        readonly vth: number;
+        readonly k: number;
+        readonly gateScale: number | null;
+        readonly d: NetId;
+        readonly g: NetId;
+        readonly s: NetId;
+      }
+  )[];
+  /** Indices into `sources` of the capacitors and inductors. */
+  readonly reactive: readonly number[];
+  /** Diode warm start, BJT regions and MOSFET operating points of the last solve. */
+  readonly regions: readonly boolean[];
+  readonly deviceRegions: readonly ('cutoff' | 'active' | 'saturation')[];
+  readonly devicePoints: readonly { readonly vgs: number; readonly vds: number }[];
+  readonly segments: readonly {
+    readonly owner: number;
+    readonly g: number;
+    readonly i: number;
+    readonly src: number;
+    readonly d: number;
+    readonly dev: number;
+  }[];
+}
+
 /**
  * Modified nodal analysis at DC operating points (Technical Design §5.4). Components stamp elements
  * via the {@link MnaStamper} API; {@link solve} assembles and solves A·x = z, iterating diode regions.
@@ -723,6 +1130,214 @@ export class MnaCircuit implements MnaStamper {
   }
 
   /**
+   * Checkpoint capture (IT-9, ADR-027): the stamp lists exactly as last stamped, the warm-start
+   * regions, the device operating points and the owner segments, as an explicit typed record without
+   * functions. Each reactive branch stores only the key `ref` returns for its {@link ReactiveState};
+   * the same state object maps to one key even when several branches share it. Purely a read. The
+   * LU factors and the work matrix are dropped on purpose: re-factoring the identical matrix is
+   * deterministic, so the rebuilt cache is bit-identical.
+   */
+  exportState(ref: (reactive: ReactiveState) => string): unknown {
+    const keys = new Map<ReactiveState, string>();
+    const keyOf = (state: ReactiveState): string => {
+      const seen = keys.get(state);
+      if (seen !== undefined) return seen;
+      const key = ref(state);
+      if (typeof key !== 'string' || key.length === 0)
+        throw new TypeError('exportState: ref must return a non-empty string per ReactiveState');
+      keys.set(state, key);
+      return key;
+    };
+    const reactiveRef = (r: Reactive): ReactiveRefC | ReactiveRefL =>
+      r.kind === 'C'
+        ? { kind: 'C', farads: r.farads, esr: r.esr, ref: keyOf(r.state) }
+        : { kind: 'L', henries: r.henries, r: r.r, emf: r.emf, ref: keyOf(r.state) };
+    const state: MnaCircuitState = {
+      kind: 'mna-circuit',
+      version: 1,
+      netCount: this.netCount,
+      conductances: this.conductances.map((c) => ({ a: c.a, b: c.b, g: c.g })),
+      currents: this.currents.map((c) => ({ from: c.from, to: c.to, amps: c.amps })),
+      sources: this.sources.map((b) => ({
+        pos: b.pos,
+        neg: b.neg,
+        volts: b.volts,
+        r: b.r,
+        returnNet: b.returnNet,
+        control: b.control ? { pos: b.control.pos, neg: b.control.neg, ratio: b.control.ratio } : null,
+        reactive: b.reactive ? reactiveRef(b.reactive) : null,
+      })),
+      diodes: this.diodes.map((d) => ({ anode: d.anode, cathode: d.cathode, vf: d.vf, rs: d.rs })),
+      devices: this.devices.map((d) =>
+        isBjt(d)
+          ? {
+              kind: 'bjt',
+              polarity: d.polarity,
+              beta: d.beta,
+              vbe: d.vbe,
+              rb: d.rb,
+              vceSat: d.vceSat,
+              rceSat: d.rceSat,
+              c: d.c,
+              b: d.b,
+              e: d.e,
+            }
+          : {
+              kind: 'mosfet',
+              polarity: d.polarity,
+              vth: d.vth,
+              k: d.k,
+              gateScale: d.gateScale ?? null,
+              d: d.d,
+              g: d.g,
+              s: d.s,
+            },
+      ),
+      reactive: [...this.reactive],
+      regions: [...this.regions],
+      deviceRegions: [...this.deviceRegions],
+      devicePoints: this.devicePoints.map((p) => ({ vgs: p.vgs, vds: p.vds })),
+      segments: this.segments.map((s) => ({
+        owner: s.owner,
+        g: s.g,
+        i: s.i,
+        src: s.src,
+        d: s.d,
+        dev: s.dev,
+      })),
+    };
+    return state;
+  }
+
+  /**
+   * Checkpoint restore (IT-9, ADR-027): replaces the stamp lists with the captured ones — nothing is
+   * restamped or re-solved. `resolve` maps each reactive reference back to the freshly built part's
+   * {@link ReactiveState} object, which is bound in place, so aliases shared with the component (and
+   * between branches) stay shared. Throws TypeError on malformed state and RangeError when the state
+   * belongs to a circuit with a different net count.
+   */
+  importState(state: unknown, resolve: (ref: string) => ReactiveState): void {
+    const st = readCircuitState(state);
+    if (st.netCount !== this.netCount)
+      throw new RangeError(`MNA checkpoint is for ${st.netCount} nets, this circuit has ${this.netCount}`);
+    const resolved = new Map<string, ReactiveState>();
+    const stateFor = (key: string): ReactiveState => {
+      const seen = resolved.get(key);
+      if (seen) return seen;
+      const rs = resolve(key);
+      if (
+        typeof rs !== 'object' ||
+        rs === null ||
+        typeof rs.volts !== 'number' ||
+        typeof rs.amps !== 'number'
+      )
+        throw new TypeError(`importState: resolve("${key}") did not return a ReactiveState`);
+      resolved.set(key, rs);
+      return rs;
+    };
+    const reactiveOf = (r: ReactiveRefC | ReactiveRefL): Reactive =>
+      r.kind === 'C'
+        ? { kind: 'C', farads: r.farads, esr: r.esr, state: stateFor(r.ref) }
+        : { kind: 'L', henries: r.henries, r: r.r, emf: r.emf, state: stateFor(r.ref) };
+    // Everything is validated and resolved into locals first: a failed import changes nothing.
+    const conductances = st.conductances.map((c): Conductance => {
+      this.checkNet(c.a);
+      this.checkNet(c.b);
+      return { kind: 'conductance', a: c.a, b: c.b, g: c.g };
+    });
+    const currents = st.currents.map((c): CurrentSource => {
+      this.checkNet(c.from);
+      this.checkNet(c.to);
+      return { kind: 'current', from: c.from, to: c.to, amps: c.amps };
+    });
+    const sources = st.sources.map((b, k): Branch => {
+      for (const n of [b.pos, b.neg, b.returnNet]) this.checkNet(n);
+      if (b.control) for (const n of [b.control.pos, b.control.neg]) this.checkNet(n);
+      return {
+        kind: 'branch',
+        handle: k as SourceHandle,
+        pos: b.pos,
+        neg: b.neg,
+        volts: b.volts,
+        r: b.r,
+        returnNet: b.returnNet,
+        control: b.control ? { pos: b.control.pos, neg: b.control.neg, ratio: b.control.ratio } : null,
+        reactive: b.reactive ? reactiveOf(b.reactive) : null,
+      };
+    });
+    const diodes = st.diodes.map((d, i): Diode => {
+      this.checkNet(d.anode);
+      this.checkNet(d.cathode);
+      return {
+        kind: 'diode',
+        handle: i as DiodeHandle,
+        anode: d.anode,
+        cathode: d.cathode,
+        vf: d.vf,
+        rs: d.rs,
+      };
+    });
+    const devices = st.devices.map((d, i): Bjt | Mosfet => {
+      if (d.kind === 'bjt') {
+        for (const n of [d.c, d.b, d.e]) this.checkNet(n);
+        return {
+          kind: 'bjt',
+          handle: i as TransistorHandle,
+          polarity: d.polarity,
+          beta: d.beta,
+          vbe: d.vbe,
+          rb: d.rb,
+          vceSat: d.vceSat,
+          rceSat: d.rceSat,
+          sign: d.polarity === 'npn' ? 1 : -1,
+          c: d.c,
+          b: d.b,
+          e: d.e,
+        };
+      }
+      for (const n of [d.d, d.g, d.s]) this.checkNet(n);
+      return {
+        kind: 'mosfet',
+        handle: i as TransistorHandle,
+        polarity: d.polarity,
+        vth: d.vth,
+        k: d.k,
+        ...(d.gateScale !== null ? { gateScale: d.gateScale } : {}),
+        sign: d.polarity === 'n' ? 1 : -1,
+        d: d.d,
+        g: d.g,
+        s: d.s,
+      };
+    });
+    const reactive = st.reactive.map((k) => {
+      if (!Number.isInteger(k) || k < 0 || k >= sources.length || !sources[k]?.reactive)
+        throw new TypeError(`MNA checkpoint: reactive index ${k} does not point at a reactive branch`);
+      return k;
+    });
+    this.conductances = conductances;
+    this.currents = currents;
+    this.sources = sources;
+    this.diodes = diodes;
+    this.devices = devices;
+    this.reactive = reactive;
+    this.regions = [...st.regions];
+    this.deviceRegions = [...st.deviceRegions];
+    this.devicePoints = st.devicePoints.map((p) => ({ vgs: p.vgs, vds: p.vds }));
+    this.segments = st.segments.map((s) => ({
+      owner: s.owner,
+      g: s.g,
+      i: s.i,
+      src: s.src,
+      d: s.d,
+      dev: s.dev,
+    }));
+    // Only the rebuildable caches are dropped; the first solve re-factors the identical matrix.
+    this.factored = null;
+    this.work = new Float64Array(0);
+    this.acc.s = null;
+  }
+
+  /**
    * Local truncation error of a backward-Euler step, relative to its tolerance (≤ 1 is acceptable).
    * `start` is the operating point at the beginning of the step with the same stamp: the second
    * derivative follows from how much the element's current (C) or voltage (L) moved across the step.
@@ -1004,6 +1619,160 @@ export class MnaCircuit implements MnaStamper {
       throw new RangeError(`Net ${net} is outside 0..${this.netCount}`);
     }
   }
+}
+
+/** Validates a serialised {@link MnaCircuit} checkpoint, failing fast with a path to the bad field. */
+function readCircuitState(state: unknown): MnaCircuitState {
+  const o = asObject(state, 'circuit');
+  if (asString(o['kind'], 'circuit.kind') !== 'mna-circuit') checkpointFail('circuit.kind', '"mna-circuit"');
+  if (asNumber(o['version'], 'circuit.version') !== 1) checkpointFail('circuit.version', '1');
+  const netCount = asNumber(o['netCount'], 'circuit.netCount');
+  const net = (v: unknown, path: string): NetId => {
+    const n = asNumber(v, path);
+    if (!Number.isInteger(n) || n < 0) checkpointFail(path, 'a non-negative integer net');
+    return n as NetId;
+  };
+  const obj = (v: unknown, path: string): Record<string, unknown> | null => {
+    if (v === null) return null;
+    return asObject(v, path);
+  };
+  const reactiveRef = (v: unknown, path: string): ReactiveRefC | ReactiveRefL | null => {
+    if (v === null) return null;
+    const r = asObject(v, path);
+    const kind = asString(r['kind'], `${path}.kind`);
+    if (kind === 'C')
+      return {
+        kind,
+        farads: asNumber(r['farads'], `${path}.farads`),
+        esr: asNumber(r['esr'], `${path}.esr`),
+        ref: asString(r['ref'], `${path}.ref`),
+      };
+    if (kind === 'L')
+      return {
+        kind,
+        henries: asNumber(r['henries'], `${path}.henries`),
+        r: asNumber(r['r'], `${path}.r`),
+        emf: asNumber(r['emf'], `${path}.emf`),
+        ref: asString(r['ref'], `${path}.ref`),
+      };
+    return checkpointFail(`${path}.kind`, '"C" or "L"');
+  };
+  const bjtRegion = (v: unknown, path: string): 'cutoff' | 'active' | 'saturation' => {
+    const s = asString(v, path);
+    if (s !== 'cutoff' && s !== 'active' && s !== 'saturation') checkpointFail(path, 'a BJT region');
+    return s;
+  };
+  return {
+    kind: 'mna-circuit',
+    version: 1,
+    netCount,
+    conductances: asArray(o['conductances'], 'circuit.conductances').map((v, i) => {
+      const c = asObject(v, `circuit.conductances[${i}]`);
+      return {
+        a: net(c['a'], `circuit.conductances[${i}].a`),
+        b: net(c['b'], `circuit.conductances[${i}].b`),
+        g: asNumber(c['g'], `circuit.conductances[${i}].g`),
+      };
+    }),
+    currents: asArray(o['currents'], 'circuit.currents').map((v, i) => {
+      const c = asObject(v, `circuit.currents[${i}]`);
+      return {
+        from: net(c['from'], `circuit.currents[${i}].from`),
+        to: net(c['to'], `circuit.currents[${i}].to`),
+        amps: asNumber(c['amps'], `circuit.currents[${i}].amps`),
+      };
+    }),
+    sources: asArray(o['sources'], 'circuit.sources').map((v, i) => {
+      const b = asObject(v, `circuit.sources[${i}]`);
+      const p = `circuit.sources[${i}]`;
+      const control = obj(b['control'], `${p}.control`);
+      return {
+        pos: net(b['pos'], `${p}.pos`),
+        neg: net(b['neg'], `${p}.neg`),
+        volts: asNumber(b['volts'], `${p}.volts`),
+        r: asNumber(b['r'], `${p}.r`),
+        returnNet: net(b['returnNet'], `${p}.returnNet`),
+        control: control
+          ? {
+              pos: net(control['pos'], `${p}.control.pos`),
+              neg: net(control['neg'], `${p}.control.neg`),
+              ratio: asNumber(control['ratio'], `${p}.control.ratio`),
+            }
+          : null,
+        reactive: reactiveRef(b['reactive'], `${p}.reactive`),
+      };
+    }),
+    diodes: asArray(o['diodes'], 'circuit.diodes').map((v, i) => {
+      const d = asObject(v, `circuit.diodes[${i}]`);
+      return {
+        anode: net(d['anode'], `circuit.diodes[${i}].anode`),
+        cathode: net(d['cathode'], `circuit.diodes[${i}].cathode`),
+        vf: asNumber(d['vf'], `circuit.diodes[${i}].vf`),
+        rs: asNumber(d['rs'], `circuit.diodes[${i}].rs`),
+      };
+    }),
+    devices: asArray(o['devices'], 'circuit.devices').map((v, i) => {
+      const d = asObject(v, `circuit.devices[${i}]`);
+      const p = `circuit.devices[${i}]`;
+      const kind = asString(d['kind'], `${p}.kind`);
+      if (kind === 'bjt') {
+        const polarity = asString(d['polarity'], `${p}.polarity`);
+        if (polarity !== 'npn' && polarity !== 'pnp') checkpointFail(`${p}.polarity`, '"npn" or "pnp"');
+        return {
+          kind,
+          polarity,
+          beta: asNumber(d['beta'], `${p}.beta`),
+          vbe: asNumber(d['vbe'], `${p}.vbe`),
+          rb: asNumber(d['rb'], `${p}.rb`),
+          vceSat: asNumber(d['vceSat'], `${p}.vceSat`),
+          rceSat: asNumber(d['rceSat'], `${p}.rceSat`),
+          c: net(d['c'], `${p}.c`),
+          b: net(d['b'], `${p}.b`),
+          e: net(d['e'], `${p}.e`),
+        };
+      }
+      if (kind === 'mosfet') {
+        const polarity = asString(d['polarity'], `${p}.polarity`);
+        if (polarity !== 'n' && polarity !== 'p') checkpointFail(`${p}.polarity`, '"n" or "p"');
+        const gateScale = d['gateScale'];
+        return {
+          kind,
+          polarity,
+          vth: asNumber(d['vth'], `${p}.vth`),
+          k: asNumber(d['k'], `${p}.k`),
+          gateScale: gateScale === null ? null : asNumber(gateScale, `${p}.gateScale`),
+          d: net(d['d'], `${p}.d`),
+          g: net(d['g'], `${p}.g`),
+          s: net(d['s'], `${p}.s`),
+        };
+      }
+      return checkpointFail(`${p}.kind`, '"bjt" or "mosfet"');
+    }),
+    reactive: asArray(o['reactive'], 'circuit.reactive').map((v, i) => asNumber(v, `circuit.reactive[${i}]`)),
+    regions: asArray(o['regions'], 'circuit.regions').map((v, i) => asBoolean(v, `circuit.regions[${i}]`)),
+    deviceRegions: asArray(o['deviceRegions'], 'circuit.deviceRegions').map((v, i) =>
+      bjtRegion(v, `circuit.deviceRegions[${i}]`),
+    ),
+    devicePoints: asArray(o['devicePoints'], 'circuit.devicePoints').map((v, i) => {
+      const pt = asObject(v, `circuit.devicePoints[${i}]`);
+      return {
+        vgs: asNumber(pt['vgs'], `circuit.devicePoints[${i}].vgs`),
+        vds: asNumber(pt['vds'], `circuit.devicePoints[${i}].vds`),
+      };
+    }),
+    segments: asArray(o['segments'], 'circuit.segments').map((v, i) => {
+      const s = asObject(v, `circuit.segments[${i}]`);
+      const p = `circuit.segments[${i}]`;
+      return {
+        owner: asNumber(s['owner'], `${p}.owner`),
+        g: asNumber(s['g'], `${p}.g`),
+        i: asNumber(s['i'], `${p}.i`),
+        src: asNumber(s['src'], `${p}.src`),
+        d: asNumber(s['d'], `${p}.d`),
+        dev: asNumber(s['dev'], `${p}.dev`),
+      };
+    }),
+  };
 }
 
 /**

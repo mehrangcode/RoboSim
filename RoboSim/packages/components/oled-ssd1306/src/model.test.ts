@@ -1,7 +1,7 @@
 import { validateManifest, type I2cDevice } from '@robosim/sim-core';
 import { bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { OLED_WIDTH, definition, manifest, pixelAt, type OledState } from './index.js';
+import { OLED_WIDTH, definition, manifest, pixelAt, type OledSsd1306, type OledState } from './index.js';
 
 /** One I²C write transfer: control byte + payload. */
 function send(dev: I2cDevice, bytes: readonly number[], t = 0): void {
@@ -120,6 +120,27 @@ describe('display.oled-ssd1306', () => {
     b.input('src', 'volts', 5);
     b.run(0.002);
     expect(state().on).toBe(false);
+  });
+
+  it('snapshots the nested chip, omitting its device facade, and restores into the existing chip', () => {
+    const { b, dev } = oled();
+    commands(dev, ADAFRUIT_INIT);
+    display(dev, frame([[3, 3]]));
+    b.run(0.002);
+    const source = b.models['d'] as OledSsd1306;
+    const snap = source.snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('device');
+
+    const fresh = oled();
+    const target = fresh.b.models['d'] as OledSsd1306;
+    const chip = (target as unknown as { chip: object }).chip;
+    expect(pixelAt(fresh.state().pixels, 3, 3)).toBe(false);
+    target.restoreState(snap);
+    // Picture and settings travel, and land in the same chip object the model already holds.
+    expect((target as unknown as { chip: object }).chip).toBe(chip);
+    expect(pixelAt(fresh.state().pixels, 3, 3)).toBe(true);
+    expect(fresh.state().on).toBe(true);
   });
 });
 

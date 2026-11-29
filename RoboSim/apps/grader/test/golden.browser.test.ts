@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { ENGINE_VERSION, grade, type GradeJob, type GradeResult } from '@robosim/sim-runtime';
+import { ENGINE_VERSION, HeadlessRun, grade, type GradeJob, type GradeResult } from '@robosim/sim-runtime';
 import { GOLDEN_FIXTURES, firstDifference } from '../src/golden.js';
 import { parseGradeJob } from '../src/job.js';
 import { codeAnalysisReady } from './code-analysis.browser.js';
@@ -25,6 +25,24 @@ describe.each(GOLDEN_FIXTURES)('golden trace $name in the browser', ({ name }) =
     expect(recorded.engineVersion).toBe(ENGINE_VERSION);
     expect(firstDifference(recorded, grade(job))).toBeNull();
   });
+});
+
+it('FR-SIM-17 restores a fresh arena run in the browser', async () => {
+  const { job } = await golden('sumo-bot');
+  const straight = grade(job);
+  const { log } = job;
+  let taken = false;
+  const result = grade(job, (run) => {
+    const sim = run.scenario.circuit.sim;
+    if (taken || sim.slice < 1000 || !sim.canSnapshot()) return undefined;
+    taken = true;
+    const fresh = new HeadlessRun({ project: log.project, firmware: log.firmware }, log.seed, log.entries);
+    fresh.scenario.circuit.sim.restoreState(sim.snapshotState());
+    fresh.logger.restoreCursor(run.logger.cursor);
+    return fresh;
+  });
+  expect(taken).toBe(true);
+  expect(firstDifference(straight, result)).toBeNull();
 });
 
 const inWorker = (job: GradeJob) =>

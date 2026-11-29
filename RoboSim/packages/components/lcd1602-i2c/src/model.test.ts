@@ -1,7 +1,7 @@
 import { validateManifest, type I2cDevice } from '@robosim/sim-core';
 import { bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { definition, manifest, type LcdState } from './index.js';
+import { definition, manifest, type Lcd1602I2c, type LcdState } from './index.js';
 
 const BL = 0x08;
 const EN = 0x04;
@@ -118,5 +118,25 @@ describe('display.lcd1602-i2c', () => {
     driver.print('Hi');
     b.run(0.002);
     expect(state()).toMatchObject({ powered: false, displayOn: false });
+  });
+
+  it('snapshots the nested HD44780, omitting its device facade, and restores into the existing chip', () => {
+    const { b, driver } = lcd();
+    driver.begin();
+    driver.print('Hi');
+    b.run(0.002);
+    const source = b.models['d'] as Lcd1602I2c;
+    const snap = source.snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('device');
+
+    const fresh = lcd();
+    const target = fresh.b.models['d'] as Lcd1602I2c;
+    const chip = (target as unknown as { lcd: object }).lcd;
+    expect(text(fresh.state(), 0).trim()).toBe('');
+    target.restoreState(snap);
+    expect((target as unknown as { lcd: object }).lcd).toBe(chip);
+    expect(text(fresh.state(), 0).trim()).toBe('Hi');
+    expect(fresh.state().backlight).toBe(true);
   });
 });

@@ -27,6 +27,26 @@ export {
 } from './scope.js';
 export { HeadlessRun, InputLogError, InputLogger, applyInput, type LiveInput } from './input-log.js';
 export {
+  KEYFRAME_BUDGET_BYTES,
+  KEYFRAME_INTERVAL_SLICES,
+  KEYFRAME_QUIESCENT_RETRIES,
+  KEYFRAME_RETENTION,
+  KeyframeStore,
+  captureKeyframe,
+  estimateBytes,
+  keyframingSupported,
+  restoreKeyframe,
+  selfCheckKeyframe,
+  type Keyframe,
+} from './keyframes.js';
+export {
+  FrameHistory,
+  HISTORY_BUDGET_BYTES,
+  HISTORY_INTERVAL_SLICES,
+  HISTORY_THIN_SPACING_SLICES,
+  type FrameSample,
+} from './history.js';
+export {
   EngineVersionMismatchError,
   MAX_SERIAL_CHARS,
   MAX_SIM_SECONDS,

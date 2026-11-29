@@ -63,6 +63,7 @@ export function ArenaView({
   arena,
   robot,
   frame = null,
+  historical = false,
   project,
   edit = null,
   label,
@@ -72,6 +73,7 @@ export function ArenaView({
   arena: ArenaModel;
   robot: RobotScene | null;
   frame?: Frame | null;
+  historical?: boolean;
   /** The running project, for sensor geometry the overlay needs (line sensor spacing). */
   project?: ProjectDocument | undefined;
   edit?: PoseEdit | null;
@@ -84,6 +86,7 @@ export function ArenaView({
   const fmt = useFormat();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<ArenaRenderer | null>(null);
+  const lastLiveTime = useRef(0);
   const [prefs, setPrefs] = useState(loadPrefs);
   const [camera, setCamera] = useState<Camera>(FIT_CAMERA);
   /** Re-render (and so redraw) after the canvas was resized. */
@@ -149,14 +152,18 @@ export function ArenaView({
   useEffect(() => {
     const r = rendererRef.current;
     if (!r) return;
-    if (frame?.simTime === 0) r.clearTrail();
+    if (!historical && frame) {
+      if (frame.simTime === 0 || frame.simTime < lastLiveTime.current) r.clearTrail();
+      lastLiveTime.current = frame.simTime;
+    }
     r.setCamera(effectiveCamera);
     r.draw({
       pose,
       zones: frame?.challenge ?? null,
       obstacles: frame?.obstacles,
       overlay,
-      trail: prefs.trail,
+      trail: prefs.trail && !historical,
+      recordTrail: !historical,
       handle: shown ? { pose: shown, valid: shownProblem === null } : null,
     });
   });

@@ -1,8 +1,69 @@
 diff --git a/dist/planck.js b/dist/planck.js
-index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..d4d569bfaefb3e2037ddb1e6a6727f1aef802f82 100755
+index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..5dc7c0847df2c7fcb6b60514f7577c89c01e449f 100755
 --- a/dist/planck.js
 +++ b/dist/planck.js
-@@ -1621,8 +1621,8 @@
+@@ -1532,24 +1532,25 @@
+     /** @class */
+     (function() {
+       function BroadPhase2() {
+-        var _this = this;
+         this.m_tree = new DynamicTree();
+         this.m_moveBuffer = [];
+-        this.query = function(aabb, queryCallback) {
+-          _this.m_tree.query(aabb, queryCallback);
+-        };
+-        this.queryCallback = function(proxyId) {
+-          if (proxyId === _this.m_queryProxyId) {
+-            return true;
+-          }
+-          var proxyIdA = math_min$6(proxyId, _this.m_queryProxyId);
+-          var proxyIdB = math_max$5(proxyId, _this.m_queryProxyId);
+-          var userDataA = _this.m_tree.getUserData(proxyIdA);
+-          var userDataB = _this.m_tree.getUserData(proxyIdB);
+-          _this.m_callback(userDataA, userDataB);
+-          return true;
+-        };
+       }
++      // RoboSim: prototype methods instead of per-instance closures, so a deep-cloned
++      // world graph carries no stale closures capturing the original broad-phase (ADR-027).
++      BroadPhase2.prototype.query = function(aabb, queryCallback) {
++        this.m_tree.query(aabb, queryCallback);
++      };
++      BroadPhase2.prototype.queryCallback = function(proxyId) {
++        if (proxyId === this.m_queryProxyId) {
++          return true;
++        }
++        var proxyIdA = math_min$6(proxyId, this.m_queryProxyId);
++        var proxyIdB = math_max$5(proxyId, this.m_queryProxyId);
++        var userDataA = this.m_tree.getUserData(proxyIdA);
++        var userDataB = this.m_tree.getUserData(proxyIdB);
++        this.m_callback(userDataA, userDataB);
++        return true;
++      };
+       BroadPhase2.prototype.getUserData = function(proxyId) {
+         return this.m_tree.getUserData(proxyId);
+       };
+@@ -1609,20 +1610,27 @@
+       };
+       BroadPhase2.prototype.updatePairs = function(addPairCallback) {
+         this.m_callback = addPairCallback;
++        var self = this;
++        var queryCallback = function(proxyId) {
++          return self.queryCallback(proxyId);
++        };
+         while (this.m_moveBuffer.length > 0) {
+           this.m_queryProxyId = this.m_moveBuffer.pop();
+           if (this.m_queryProxyId === null) {
+             continue;
+           }
+           var fatAABB = this.m_tree.getFatAABB(this.m_queryProxyId);
+-          this.m_tree.query(fatAABB, this.queryCallback);
++          this.m_tree.query(fatAABB, queryCallback);
+         }
++        // RoboSim: the pair callback closes over the world; drop the scratch reference
++        // so no closure capturing the world is retained between steps (ADR-027).
++        this.m_callback = null;
+       };
        return BroadPhase2;
      })()
    );
@@ -13,7 +74,7 @@ index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..d4d569bfaefb3e2037ddb1e6a6727f1a
    var math_sqrt$4 = Math.sqrt;
    function vec2(x2, y) {
      return { x: x2, y };
-@@ -1825,9 +1825,9 @@
+@@ -1825,9 +1833,9 @@
      out.p.y = y;
      return out;
    }
@@ -26,7 +87,7 @@ index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..d4d569bfaefb3e2037ddb1e6a6727f1a
    var Rot = (
      /** @class */
      (function() {
-@@ -1944,7 +1944,7 @@
+@@ -1944,7 +1952,7 @@
        return Rot2;
      })()
    );
@@ -35,7 +96,7 @@ index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..d4d569bfaefb3e2037ddb1e6a6727f1a
    var math_PI$5 = Math.PI;
    var temp$7 = vec2(0, 0);
    var Sweep = (
-@@ -2144,8 +2144,8 @@
+@@ -2144,8 +2152,8 @@
        return Velocity2;
      })()
    );
@@ -46,11 +107,86 @@ index 90d9d9423217c882bdcae3a16bcab43a4246d1a4..d4d569bfaefb3e2037ddb1e6a6727f1a
    var Position = (
      /** @class */
      (function() {
+@@ -5835,6 +5843,13 @@
+         s_registers[type1] = s_registers[type1] || {};
+         s_registers[type1][type2] = callback;
+       };
++      // RoboSim: read the stable shape-pair collision callback without touching a world
++      // graph, so a checkpoint stores only the (typeA, typeB) reference and rebinds it on
++      // restore instead of carrying a function (ADR-027, IT-9).
++      Contact2.getEvaluateFcn = function(typeA, typeB) {
++        return (s_registers[typeA] && s_registers[typeA][typeB]) ||
++          (s_registers[typeB] && s_registers[typeB][typeA]) || null;
++      };
+       Contact2.create = function(fixtureA, indexA, fixtureB, indexB) {
+         var typeA = fixtureA.m_shape.m_type;
+         var typeB = fixtureB.m_shape.m_type;
 diff --git a/dist/planck.mjs b/dist/planck.mjs
-index 85183fc98d5646f0105019abd55a9313dc1a9559..019a20783260e5406538352c2e5a1921a45daf41 100755
+index 85183fc98d5646f0105019abd55a9313dc1a9559..fe58711d4bc9c8ebac07e77f6cc210b1fa893afb 100755
 --- a/dist/planck.mjs
 +++ b/dist/planck.mjs
-@@ -1617,8 +1617,8 @@ var BroadPhase = (
+@@ -1528,24 +1528,25 @@
+   /** @class */
+   (function() {
+     function BroadPhase2() {
+-      var _this = this;
+       this.m_tree = new DynamicTree();
+       this.m_moveBuffer = [];
+-      this.query = function(aabb, queryCallback) {
+-        _this.m_tree.query(aabb, queryCallback);
+-      };
+-      this.queryCallback = function(proxyId) {
+-        if (proxyId === _this.m_queryProxyId) {
+-          return true;
+-        }
+-        var proxyIdA = math_min$6(proxyId, _this.m_queryProxyId);
+-        var proxyIdB = math_max$5(proxyId, _this.m_queryProxyId);
+-        var userDataA = _this.m_tree.getUserData(proxyIdA);
+-        var userDataB = _this.m_tree.getUserData(proxyIdB);
+-        _this.m_callback(userDataA, userDataB);
+-        return true;
+-      };
+     }
++    // RoboSim: prototype methods instead of per-instance closures, so a deep-cloned
++    // world graph carries no stale closures capturing the original broad-phase (ADR-027).
++    BroadPhase2.prototype.query = function(aabb, queryCallback) {
++      this.m_tree.query(aabb, queryCallback);
++    };
++    BroadPhase2.prototype.queryCallback = function(proxyId) {
++      if (proxyId === this.m_queryProxyId) {
++        return true;
++      }
++      var proxyIdA = math_min$6(proxyId, this.m_queryProxyId);
++      var proxyIdB = math_max$5(proxyId, this.m_queryProxyId);
++      var userDataA = this.m_tree.getUserData(proxyIdA);
++      var userDataB = this.m_tree.getUserData(proxyIdB);
++      this.m_callback(userDataA, userDataB);
++      return true;
++    };
+     BroadPhase2.prototype.getUserData = function(proxyId) {
+       return this.m_tree.getUserData(proxyId);
+     };
+@@ -1605,20 +1606,27 @@
+     };
+     BroadPhase2.prototype.updatePairs = function(addPairCallback) {
+       this.m_callback = addPairCallback;
++      var self = this;
++      var queryCallback = function(proxyId) {
++        return self.queryCallback(proxyId);
++      };
+       while (this.m_moveBuffer.length > 0) {
+         this.m_queryProxyId = this.m_moveBuffer.pop();
+         if (this.m_queryProxyId === null) {
+           continue;
+         }
+         var fatAABB = this.m_tree.getFatAABB(this.m_queryProxyId);
+-        this.m_tree.query(fatAABB, this.queryCallback);
++        this.m_tree.query(fatAABB, queryCallback);
+       }
++      // RoboSim: the pair callback closes over the world; drop the scratch reference
++      // so no closure capturing the world is retained between steps (ADR-027).
++      this.m_callback = null;
+     };
      return BroadPhase2;
    })()
  );
@@ -61,7 +197,7 @@ index 85183fc98d5646f0105019abd55a9313dc1a9559..019a20783260e5406538352c2e5a1921
  var math_sqrt$4 = Math.sqrt;
  function vec2(x2, y) {
    return { x: x2, y };
-@@ -1821,9 +1821,9 @@ function detransformTransform(out, a2, b2) {
+@@ -1821,9 +1829,9 @@
    out.p.y = y;
    return out;
  }
@@ -74,7 +210,7 @@ index 85183fc98d5646f0105019abd55a9313dc1a9559..019a20783260e5406538352c2e5a1921
  var Rot = (
    /** @class */
    (function() {
-@@ -1940,7 +1940,7 @@ var Rot = (
+@@ -1940,7 +1948,7 @@
      return Rot2;
    })()
  );
@@ -83,7 +219,7 @@ index 85183fc98d5646f0105019abd55a9313dc1a9559..019a20783260e5406538352c2e5a1921
  var math_PI$5 = Math.PI;
  var temp$7 = vec2(0, 0);
  var Sweep = (
-@@ -2140,8 +2140,8 @@ var Velocity = (
+@@ -2140,8 +2148,8 @@
      return Velocity2;
    })()
  );
@@ -94,3 +230,17 @@ index 85183fc98d5646f0105019abd55a9313dc1a9559..019a20783260e5406538352c2e5a1921
  var Position = (
    /** @class */
    (function() {
+@@ -5831,6 +5839,13 @@
+       s_registers[type1] = s_registers[type1] || {};
+       s_registers[type1][type2] = callback;
+     };
++    // RoboSim: read the stable shape-pair collision callback without touching a world
++    // graph, so a checkpoint stores only the (typeA, typeB) reference and rebinds it on
++    // restore instead of carrying a function (ADR-027, IT-9).
++    Contact2.getEvaluateFcn = function(typeA, typeB) {
++      return (s_registers[typeA] && s_registers[typeA][typeB]) ||
++        (s_registers[typeB] && s_registers[typeB][typeA]) || null;
++    };
+     Contact2.create = function(fixtureA, indexA, fixtureB, indexB) {
+       var typeA = fixtureA.m_shape.m_type;
+       var typeB = fixtureB.m_shape.m_type;

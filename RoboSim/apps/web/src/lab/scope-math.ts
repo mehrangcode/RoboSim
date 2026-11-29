@@ -19,6 +19,32 @@ export const SLICE_S = 0.001;
 export type ScopeSource = Pick<ScopeBuffer, 'start' | 'end' | 'channels' | 'value' | 'pwmAt'> &
   Partial<Pick<ScopeBuffer, 'fine'>>;
 
+export function scopeThrough(
+  buffer: ScopeBuffer,
+  slice: number,
+): (ScopeSource & Pick<ScopeBuffer, 'unresolved'>) | null {
+  const end = Math.min(buffer.end, slice + 1);
+  if (end <= buffer.start) return null;
+  const fineByChannel = new Map<number, ReturnType<ScopeBuffer['fine']>>();
+  return {
+    start: buffer.start,
+    end,
+    channels: buffer.channels,
+    unresolved: buffer.unresolved,
+    value: (ch, k, field) => (k < end ? buffer.value(ch, k, field) : NaN),
+    pwmAt: (ch, k) => (k < end ? buffer.pwmAt(ch, k) : null),
+    fine: (ch) => {
+      const cached = fineByChannel.get(ch);
+      if (cached) return cached;
+      const fine = buffer.fine(ch);
+      const to = lowerBound(fine.t, fine.from, fine.to, slice * SLICE_S + 1e-12);
+      const clipped = { ...fine, to };
+      fineByChannel.set(ch, clipped);
+      return clipped;
+    },
+  };
+}
+
 /** Slice whose reading covers time `t` (s): (k − 1, k] ms. */
 const sliceOf = (t: number) => Math.ceil(t / SLICE_S - 1e-9);
 const frac = (x: number) => x - Math.floor(x);

@@ -2,7 +2,7 @@ import { UNO_ELECTRICAL, avrUno } from '@robosim/board-avr-uno';
 import { validateManifest, type Level } from '@robosim/sim-core';
 import { bench, dcSupply, firmware, fixedResistor } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { definitions, hc00, hc08, hc14, hc32, hc86, type GateArrayState } from './index.js';
+import { definitions, hc00, hc08, hc14, hc32, hc86, type GateArray, type GateArrayState } from './index.js';
 
 /** One 74HC chip on 5 V with gate 1's inputs held at the given levels and a 10 kΩ load on 1Y. */
 function gate1(def: (typeof definitions)[number], a: Level, b: Level = 0) {
@@ -157,5 +157,22 @@ describe('74HC gate arrays', () => {
     });
     b.run(0.03);
     expect(b.sim.mcu?.pinOutputs().get('D13')?.level).toBe(1);
+  });
+
+  it('snapshots input levels and outputs omitting the gate function, restoring in place', () => {
+    // A bare walk would refuse `variant.logic` (the gate function closure); the adapter omits it.
+    const source = gate1(hc08, 1, 1);
+    source.run(0.002);
+    const model = source.models['ic'] as GateArray;
+    const snap = model.snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('variant');
+
+    const target = gate1(hc08, 0, 0);
+    target.run(0.002);
+    const fresh = target.models['ic'] as GateArray;
+    expect(fresh.snapshot().outputs).toEqual([0, 0, 0, 0]);
+    fresh.restoreState(snap);
+    expect(fresh.snapshot().outputs).toEqual([1, 0, 0, 0]);
   });
 });

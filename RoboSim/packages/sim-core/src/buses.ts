@@ -36,6 +36,18 @@ export class I2cRouter implements I2cBusHandler {
     private readonly ctx: BusContext,
   ) {}
 
+  snapshotState(): readonly number[] {
+    return this.active.map((device) => this.devices.indexOf(device));
+  }
+
+  restoreState(state: readonly number[]): void {
+    this.active = state.map((index) => {
+      const device = this.devices[index];
+      if (!device) throw new RangeError(`Unknown checkpoint I²C device ${index}`);
+      return device;
+    });
+  }
+
   start(_repeated: boolean, time: number): void {
     this.finish(time);
   }

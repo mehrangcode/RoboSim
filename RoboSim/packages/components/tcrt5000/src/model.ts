@@ -1,5 +1,7 @@
 import {
+  captureFields,
   irReflectance,
+  restoreFields,
   type ComponentIO,
   type ComponentModel,
   type Fault,
@@ -120,5 +122,18 @@ export class Tcrt5000 implements ComponentModel<Tcrt5000Props, Tcrt5000State> {
       d0: this.d0,
       indicator: this.vcc >= MIN_VCC && this.d0 === 0,
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): everything the walker copies. `ctx` closes over the Simulation's
+   * per-component Prng — a deterministic binding that `init` recreates on a fresh build while the
+   * Prng itself is restored in place — so it is omitted, not walked.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['ctx']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 }

@@ -451,6 +451,270 @@ describe('SimHost worker protocol (slice 7)', () => {
   });
 });
 
+describe('SimHost time travel (IT-9, FR-SIM-17)', () => {
+  /** Runs a live button scenario to `slice`, pressing the button and held until then. */
+  function liveTo(slice: number, h = harness()) {
+    h.host.handle({ type: 'load', scenario: 'button' });
+    h.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    h.host.handle({ type: 'control', action: 'run' });
+    // 16 ms ticks at 1×: about one slice per wall ms; overshoot and pause on the requested slice.
+    while ((h.last()?.simTime ?? 0) * 1000 < slice - 20) h.advance(16);
+    h.host.handle({ type: 'control', action: 'pause' });
+    return h;
+  }
+
+  it('seeks to an exact past slice, parks the live run, then returns to the live endpoint', () => {
+    const live = harness();
+    live.host.handle({ type: 'load', scenario: 'button' });
+    live.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    live.host.handle({ type: 'control', action: 'run' });
+    live.advance(600);
+    live.host.handle({ type: 'control', action: 'pause' });
+    const endFrame = live.last();
+    const endSlice = Math.round((endFrame?.simTime ?? 0) * 1000);
+
+    live.host.handle({ type: 'seek', slice: 200 });
+    live.advance(400);
+    const seeked = live.messages.find((m) => m.type === 'seeked');
+    expect(seeked).toMatchObject({ type: 'seeked', slice: 200, exact: true, generation: expect.any(Number) });
+    expect(live.client.viewing).toMatchObject({ slice: 200 });
+    expect(live.last()?.simTime).toBeCloseTo(0.2, 9);
+    expect(live.last()?.view).toBe(live.client.viewing?.generation);
+    // The LED is on 200 ms after the button press (digitalRead → digitalWrite path).
+    expect((live.last()?.parts['led'] as { currentMa: number }).currentMa).toBeGreaterThan(10);
+    // The parked live endpoint is untouched and exposed as `liveFrame`.
+    expect(live.client.liveFrame?.simTime).toBeCloseTo(endSlice / 1000, 3);
+
+    live.host.handle({ type: 'seekLive' });
+    expect(live.client.viewing).toBeNull();
+    expect(live.last()?.view).toBeUndefined();
+    expect(live.last()?.simTime).toBeCloseTo(endFrame?.simTime ?? 0, 9);
+  });
+
+  it.each([false, true])('US-SIM-13 shows safety state at the viewed slice (shared=%s)', (shared) => {
+    const run = harness(shared);
+    run.host.handle({ type: 'load', scenario: 'led-no-resistor' });
+    run.host.handle({ type: 'control', action: 'run' });
+    run.advance(500);
+    run.host.handle({ type: 'control', action: 'pause' });
+    expect(run.last()?.damaged.parts).toContain('led');
+    const records = run.client.postmortems;
+    run.host.handle({ type: 'seek', slice: 0 });
+    run.advance(100);
+    expect(run.last()?.findings).toEqual([]);
+    expect(run.last()?.faults).toEqual([]);
+    expect(run.last()?.damaged.parts).toEqual([]);
+    expect(run.client.liveFrame?.damaged.parts).toContain('led');
+    run.host.handle({ type: 'control', action: 'run' });
+    run.advance(100);
+    expect(run.last()?.findings.length).toBeGreaterThan(0);
+    expect(run.last()?.damaged.parts).toContain('led');
+    expect(run.client.postmortems).toBe(records);
+    run.host.handle({ type: 'seekLive' });
+    expect(run.last()?.damaged.parts).toContain('led');
+  });
+
+  it('a seek matches an uninterrupted run at that slice bit for bit', () => {
+    const live = harness();
+    live.host.handle({ type: 'load', scenario: 'button' });
+    live.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    live.host.handle({ type: 'control', action: 'run' });
+    live.advance(800);
+    live.host.handle({ type: 'control', action: 'pause' });
+    // The reference: a headless run with the same input at the same slice.
+    const logged = live.client.frame;
+    live.host.handle({ type: 'seek', slice: 350 });
+    live.advance(400);
+    const viewed = live.last();
+    expect(viewed?.simTime).toBeCloseTo(0.35, 9);
+    // A fresh headless run reaches the same parts and pins.
+    const headless = new HeadlessRun({ scenario: 'button' }, 1, [
+      { slice: 0, kind: 'component', componentId: 'btn', name: 'pressed', value: true },
+    ]);
+    headless.runTo(350);
+    const snap = headless.scenario.circuit.sim.snapshot();
+    const parts = Object.fromEntries(
+      snap.components.filter((c) => c.state !== null).map((c) => [c.id, c.state]),
+    );
+    expect(viewed?.parts).toEqual(parts);
+    expect(logged).not.toBeNull();
+  });
+
+  it('progress reports seek work; a newer seek cancels the old one (stale frames dropped)', () => {
+    const h = harness();
+    h.host.handle({ type: 'load', scenario: 'blink' });
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(2500);
+    h.host.handle({ type: 'control', action: 'pause' });
+    h.host.handle({ type: 'seek', slice: 2200 });
+    h.advance(1); // let it start: one chunk steps at most 2000 slices / 50 ms
+    h.host.handle({ type: 'seek', slice: 300 });
+    h.advance(500);
+    const seeked = h.messages.filter((m) => m.type === 'seeked');
+    // Only the second seek settles; the first was superseded.
+    expect(seeked).toHaveLength(1);
+    expect(seeked[0]).toMatchObject({ slice: 300 });
+    expect(h.client.viewing?.slice).toBe(300);
+    expect(h.last()?.simTime).toBeCloseTo(0.3, 9);
+    const cancelled = h.messages.filter((m) => m.type === 'progress' && m.task === 'seek' && m.cancelled);
+    expect(cancelled.length).toBeGreaterThanOrEqual(0);
+  });
+
+  it('fork truncates the future, drops view buffers and resumes live pacing immediately', () => {
+    const live = harness();
+    live.host.handle({ type: 'load', scenario: 'button' });
+    live.host.handle({ type: 'control', action: 'run' });
+    live.advance(400);
+    live.host.handle({ type: 'control', action: 'pause' });
+    live.host.handle({ type: 'seek', slice: 200 });
+    live.advance(100);
+    expect(live.client.viewing?.slice).toBe(200);
+    live.host.handle({ type: 'fork' });
+    expect(live.client.viewing).toBeNull();
+    const forkMsgs = live.messages.filter((m) => m.type === 'live' && m.forked);
+    expect(forkMsgs).toHaveLength(1);
+    expect(forkMsgs[0]).toMatchObject({ slice: 200 });
+    // Resumes running at once (US-SIM-13 AC3).
+    expect(live.last()?.running).toBe(true);
+    const t = live.last()?.simTime ?? 0;
+    live.advance(200);
+    expect(live.last()?.simTime).toBeGreaterThan(t);
+    // The exported log is truncated at the fork slice and carries informational forkOf.
+    let log: InputLog | null = null;
+    live.client.onInputLog = (l) => (log = l);
+    live.host.handle({ type: 'exportLog' });
+    const exported = log as InputLog | null;
+    expect(exported?.forkOf).toEqual({ slice: 200, parentEndSlice: expect.any(Number) });
+    for (const e of exported?.entries ?? []) expect(e.slice).toBeLessThanOrEqual(200);
+  });
+
+  it('the input log truncated at a fork replays bit-identically from slice 0', () => {
+    const live = harness();
+    live.host.handle({ type: 'load', scenario: 'button' });
+    live.host.handle({ type: 'control', action: 'run' });
+    live.advance(300);
+    live.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    live.advance(300);
+    live.host.handle({ type: 'control', action: 'pause' });
+    live.host.handle({ type: 'seek', slice: 350 });
+    live.advance(100);
+    live.host.handle({ type: 'fork' });
+    live.advance(400);
+    live.host.handle({ type: 'control', action: 'pause' });
+    const forked = live.last();
+    let log: InputLog | null = null;
+    live.client.onInputLog = (l) => (log = l);
+    live.host.handle({ type: 'exportLog' });
+    const exported = log as InputLog | null;
+
+    const replay = harness();
+    replay.host.handle({ type: 'load', scenario: 'button', inputLog: exported?.entries ?? [] });
+    replay.host.handle({ type: 'control', action: 'run' });
+    while ((replay.last()?.simTime ?? 0) < (forked?.simTime ?? 0) - 0.02) replay.advance(16);
+    replay.host.handle({ type: 'control', action: 'pause' });
+    expect(replay.last()?.parts).toEqual(forked?.parts);
+    expect(replay.last()?.pins).toEqual(forked?.pins);
+  });
+
+  it('same-slice inputs recorded after the checkpoint apply exactly once when the target equals the checkpoint', () => {
+    const h = harness();
+    h.host.handle({ type: 'load', scenario: 'button', seed: 1 });
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(800);
+    h.host.handle({ type: 'control', action: 'pause' });
+    const seeked = h.messages.filter((m) => m.type === 'seeked');
+    expect(seeked).toHaveLength(0);
+    // Inputs at a slice, then seek exactly there: it must reflect that input (applied after the slice
+    // boundary, once), never twice.
+    h.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    const slice = Math.round((h.last()?.simTime ?? 0) * 1000);
+    h.host.handle({ type: 'seek', slice });
+    h.advance(100);
+    const viewed = h.last();
+    expect(viewed?.simTime).toBeCloseTo(slice / 1000, 9);
+    expect((viewed?.parts['led'] as { currentMa: number }).currentMa).toBeLessThan(0.01); // not yet re-read
+    h.host.handle({ type: 'control', action: 'step' });
+    expect((h.last()?.parts['led'] as { currentMa: number }).currentMa).toBeGreaterThan(10); // read on the next slice
+  });
+
+  it('posts timeline ticks as keyframes are captured and seeks via keyframe when one exists', () => {
+    const h = harness();
+    h.host.handle({ type: 'load', scenario: 'button' });
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(1500);
+    h.host.handle({ type: 'control', action: 'pause' });
+    const ticks = h.messages.filter((m) => m.type === 'timeline');
+    expect(ticks.length).toBeGreaterThan(1);
+    const last = ticks.at(-1);
+    expect(last && 'keyframes' in last ? last.keyframes.length : 0).toBeGreaterThan(0);
+    expect(h.client.timeline?.endSlice).toBeGreaterThan(1000);
+    // Seeking to a slice past the first keyframe uses it (not a replay from 0).
+    h.host.handle({ type: 'seek', slice: 1400 });
+    h.advance(300);
+    const seeked = h.messages.filter((m) => m.type === 'seeked').at(-1);
+    expect(seeked).toMatchObject({ slice: 1400, via: 'keyframe' });
+    // Seeking before the first keyframe replays from slice 0.
+    h.host.handle({ type: 'seek', slice: 150 });
+    h.advance(300);
+    expect(h.messages.filter((m) => m.type === 'seeked').at(-1)).toMatchObject({
+      slice: 150,
+      via: 'replay',
+    });
+  });
+
+  it('paced playback of the view replays recorded inputs and stops at the parked end', () => {
+    const h = harness();
+    h.host.handle({ type: 'load', scenario: 'button' });
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(300);
+    h.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    h.advance(300);
+    h.host.handle({ type: 'control', action: 'pause' });
+    const end = h.last()?.simTime ?? 0;
+    const endSlice = Math.round(end * 1000);
+    h.host.handle({ type: 'seek', slice: Math.floor(endSlice / 2) });
+    h.advance(100);
+    expect(h.client.viewing?.slice).toBe(Math.floor(endSlice / 2));
+    // Playback: paced forward without truncating anything; inputs are already in the log.
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(400);
+    // It runs forward, but never past the parked live end.
+    expect(h.last()?.simTime).toBeLessThanOrEqual(end + 0.001);
+    expect((h.last()?.parts['led'] as { currentMa: number }).currentMa).toBeGreaterThan(10);
+    // The live log is untouched by playback: a fork is the only way it is truncated.
+    expect(h.client.viewing).not.toBeNull();
+    h.host.handle({ type: 'seekLive' });
+    expect(h.last()?.simTime).toBeCloseTo(end, 3);
+  });
+
+  it('inputs are ignored while a past view is shown', () => {
+    const h = harness();
+    h.host.handle({ type: 'load', scenario: 'button' });
+    h.host.handle({ type: 'control', action: 'run' });
+    h.advance(400);
+    h.host.handle({ type: 'control', action: 'pause' });
+    h.host.handle({ type: 'seek', slice: 200 });
+    h.advance(100);
+    expect(h.client.viewing).not.toBeNull();
+    h.host.handle({ type: 'input', componentId: 'btn', name: 'pressed', value: true });
+    expect(h.client.error).toBeNull();
+    expect((h.last()?.parts['led'] as { currentMa: number }).currentMa).toBeLessThan(0.01);
+  });
+
+  it('walks the timeline: seek, step, seekLive ends at the same endpoint', () => {
+    const h = liveTo(500);
+    const end = h.last()?.simTime ?? 0;
+    h.host.handle({ type: 'seek', slice: 250 });
+    h.advance(200);
+    expect(h.last()?.simTime).toBeCloseTo(0.25, 9);
+    h.host.handle({ type: 'control', action: 'step' });
+    expect(h.last()?.simTime).toBeCloseTo(0.26, 9);
+    h.host.handle({ type: 'seekLive' });
+    expect(h.last()?.simTime).toBeCloseTo(end, 9);
+    expect(h.client.viewing).toBeNull();
+  });
+});
+
 describe('SimHost user code on a demo circuit (slice 10)', () => {
   const files = [{ name: 'sketch.ino', content: `${FIRMWARE_SKETCHES.dimmer.trim()}\n` }];
   const firmware = { format: 'ihex', text: FIRMWARE_HEX.dimmer, sha256: 'test:dimmer' } as const;

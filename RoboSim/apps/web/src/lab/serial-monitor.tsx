@@ -62,6 +62,7 @@ export function SerialMonitor({
   onClear,
   onCompare,
   onBaudChange,
+  throughSlice,
   bare = false,
 }: {
   log: SerialLog;
@@ -74,6 +75,8 @@ export function SerialMonitor({
   /** Opens the serial diff. */
   onCompare?: () => void;
   onBaudChange?: (baud: number) => void;
+  /** Read-only history cut; worker UART chunks are stamped during, not after, the slice. */
+  throughSlice?: number | undefined;
   /** Without the card frame and title (inside the editor dock). */
   bare?: boolean;
 }) {
@@ -97,8 +100,18 @@ export function SerialMonitor({
     });
 
   const { version } = log;
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` marks in-place appends to the log.
-  const decoded = useMemo(() => decodeSerial(log.chunks, settings.baud), [log, version, settings.baud]);
+  const inspecting = throughSlice !== undefined;
+  const decoded = useMemo(
+    () =>
+      decodeSerial(
+        throughSlice === undefined
+          ? log.chunks
+          : (archive?.chunks ?? log.chunks).filter((chunk) => chunk.slice < throughSlice),
+        settings.baud,
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` marks in-place appends to the log.
+    [archive, log, version, settings.baud, throughSlice],
+  );
 
   useEffect(() => {
     const el = out.current;
@@ -108,7 +121,7 @@ export function SerialMonitor({
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const text = line + LINE_ENDINGS[settings.lineEnding];
-    if (!text) return;
+    if (inspecting || !text) return;
     send({ type: 'serial', text });
     setLine('');
   };
@@ -186,12 +199,12 @@ export function SerialMonitor({
             {t('shell:lab.serial.autoscroll')}
           </label>
         )}
-        {onClear && (
+        {onClear && !inspecting && (
           <Button size="sm" variant="ghost" onClick={onClear} disabled={!decoded.lines.length}>
             {t('shell:lab.serial.clear')}
           </Button>
         )}
-        {archive && (
+        {archive && !inspecting && (
           <div
             className="relative"
             onKeyDown={(e) => {
@@ -228,7 +241,7 @@ export function SerialMonitor({
             )}
           </div>
         )}
-        {onCompare && (
+        {onCompare && !inspecting && (
           <Button size="sm" variant="ghost" onClick={onCompare}>
             {t('shell:lab.serialDiff.compare')}
           </Button>
@@ -273,12 +286,13 @@ export function SerialMonitor({
           // Serial text is LTR; the empty field keeps the page direction so the placeholder reads right.
           dir={line ? 'ltr' : undefined}
           value={line}
+          disabled={inspecting}
           onChange={(e) => setLine(e.target.value)}
           aria-label={t('shell:lab.serial.input')}
           placeholder={t('shell:lab.serial.placeholder')}
           className="min-w-0 flex-1 rounded-md border border-line bg-transparent px-2 py-1 font-mono text-sm placeholder:font-sans"
         />
-        <Button size="sm" type="submit" disabled={!line && settings.lineEnding === 'none'}>
+        <Button size="sm" type="submit" disabled={inspecting || (!line && settings.lineEnding === 'none')}>
           {t('shell:lab.serial.send')}
         </Button>
       </form>

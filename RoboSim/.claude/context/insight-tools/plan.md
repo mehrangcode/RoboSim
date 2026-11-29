@@ -19,7 +19,7 @@ Technical-Design §18.<n> and the Release-Plan IT table row before starting.
 - [x] IT-6 — Find a part by function (ADR-028 manifest extensions) · FR-CIR-12 · US-CIR-09 · TD §18.6
 - [x] IT-7 — Wiring hints and auto-tidy · FR-CIR-11 · US-CIR-08 · TD §18.7
 - [x] IT-8 — Damage post-mortem · FR-SIM-16 · US-SIM-12 · TD §18.8 · after IT-2, IT-3
-- [ ] IT-9 — Time-travel scrubber (ADR-027) · FR-SIM-17 · US-SIM-13 · TD §18.9
+- [x] IT-9 — Time-travel scrubber (ADR-027) · FR-SIM-17 · US-SIM-13 · TD §18.9
 - [ ] IT-10 — Ghost run and A/B · FR-ARN-13 · US-ARN-09 · TD §18.10
 - [ ] IT-11 — Shareable run links (ADR-031) · FR-SIM-12 · US-SIM-08 · TD §18.11
 - [ ] IT-12 — Fault injection (ENGINE_VERSION bump) · FR-SIM-19 · US-SIM-15 · TD §18.12
@@ -110,3 +110,10 @@ Technical-Design §18.<n> and the Release-Plan IT table row before starting.
 - [x] e. i18n EN/FA `postmortem.*`
 - [x] f. perf budgets; goldens unchanged; `pnpm verify`; browser check FA/EN on safety demos
 - [x] g. docs sync (PRD, TD §18.8 note, Release-Plan, README)
+
+## IT-9 detailed steps (owner answers 2026-11-29: enabled by default, exact seek under 300 ms across a full 60-second reference run; never commit)
+- [x] a. Full engine checkpoint adapters: scheduler and components, solver and reactive aliasing, bus and PRNG, AVR and Planck, safety and challenge observers.
+- [x] b. Worker and client: bounded history and checkpoints, cancellable exact seek, parked original, explicit fork and replayable truncated log.
+- [x] c. Editor and localization: sampled scrub, keyboard and RTL, historical instrument windows and non-destructive damage Replay.
+- [x] d. Golden checkpoint round-trips, targeted browser parity, and bilingual browser smoke.
+- [x] e. Reference seek and memory checks passed (164 ms worker and 208 ms Chromium worst); `pnpm verify` 279/279 plus final affected-package checks; PRD, technical design, ADR, release plan, and README synced. Separate multimeter benchmark and Chromium-to-committed sumo check noted in context.

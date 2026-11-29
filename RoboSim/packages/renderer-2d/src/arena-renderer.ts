@@ -31,8 +31,10 @@ export interface DrawState {
   /** Live poses of pushable obstacles by id (others stay where the arena puts them). */
   readonly obstacles?: Readonly<Record<string, Pose>> | undefined;
   readonly overlay?: SensorOverlay | null;
-  /** Draw the path driven so far (it is recorded either way). */
+  /** Draw the path driven so far. */
   readonly trail?: boolean;
+  /** Historical views must not append their positions to the live path. */
+  readonly recordTrail?: boolean;
   /** Start-pose editing: the robot drawn at the pose with a rotate handle. */
   readonly handle?: PoseHandle | null;
 }
@@ -90,7 +92,7 @@ export class ArenaRenderer {
       ctx.strokeRect(a.x, b.y, b.x - a.x, a.y - b.y);
     }
     const pose = state.pose ?? null;
-    if (pose) this.recordTrail(pose);
+    if (pose && state.recordTrail !== false) this.recordTrail(pose);
     if (state.trail !== false) this.drawTrail(t);
     if (this.robot && state.handle) {
       this.drawRobot(t, this.robot, state.handle.pose, state.handle.valid ? null : this.theme.bodyInvalid);

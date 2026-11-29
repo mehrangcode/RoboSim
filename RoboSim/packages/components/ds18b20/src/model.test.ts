@@ -1,4 +1,10 @@
-import { validateManifest, type ComponentIO, type Level } from '@robosim/sim-core';
+import {
+  captureFields,
+  restoreFields,
+  validateManifest,
+  type ComponentIO,
+  type Level,
+} from '@robosim/sim-core';
 import { bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
 import { crc8, definition, manifest, type Ds18b20, type Ds18b20State } from './index.js';
@@ -194,5 +200,24 @@ describe('sensor.ds18b20', () => {
     parasite.reset();
     parasite.write(0xcc, 0xb4);
     expect(parasite.readBit()).toBe(0);
+  });
+
+  it('checkpoints through its OpenDrainWatch latches without a per-model adapter', () => {
+    // No snapshotState on the model; the walker copies its fields and copes with `watch`.
+    const source = oneWire();
+    source.reset();
+    source.write(0xcc, 0x44); // CONVERT T: the phase becomes "busy" and the DQ latch is held low
+    const [sourceSensor] = source.sensors;
+    if (!sourceSensor) throw new Error('expected a sensor');
+    const checkpoint = captureFields(sourceSensor);
+    const target = oneWire();
+    const [targetSensor] = target.sensors;
+    if (!targetSensor) throw new Error('expected a sensor');
+    restoreFields(targetSensor, checkpoint);
+    expect(target.b.state<Ds18b20State>('t0')).toMatchObject({
+      rom: source.b.state<Ds18b20State>('t0').rom,
+    });
+    // The conversion the checkpoint carried is still in flight on the fresh sensor.
+    expect(target.b.state<Ds18b20State>('t0').converting).toBe(source.b.state<Ds18b20State>('t0').converting);
   });
 });

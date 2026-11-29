@@ -1,4 +1,5 @@
 import type { ComponentIO, Level, NetId, PinMode } from './contracts.js';
+import { captureFields, restoreFields } from './state.js';
 
 /** What the firmware just did to an open-drain line: pulled it low, or let go after `lowFor` seconds. */
 export type LineEvent =
@@ -20,6 +21,18 @@ export class OpenDrainWatch {
 
   mode(mode: PinMode, level: Level, time: number): LineEvent | null {
     return this.drive(mode === 'output' && level === 0, time);
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): only the low-since timestamp is mutable, so the walker handles it.
+   * Present explicitly so the adapter lives next to the latch it captures.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this);
+  }
+
+  restoreState(state: Record<string, unknown>): void {
+    restoreFields(this, state);
   }
 
   /** The firmware is holding the line low now. */

@@ -1,6 +1,8 @@
 import {
   RegisterPort,
+  captureFields,
   dmath,
+  restoreFields,
   stampPullUp,
   type ComponentIO,
   type ComponentModel,
@@ -194,6 +196,20 @@ export class Mpu6050 implements ComponentModel<Mpu6050Props, Mpu6050State> {
       gyroDps: [...this.gyro],
       temperatureC: this.temperature(),
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): registers, the DLPF/sample clocks, offsets and velocity window are
+   * mutable and walked; `random` closes over the per-component Prng and `device` over this very model —
+   * deterministic bindings `init` recreates on a fresh build (the Prng itself is restored in place), so
+   * they are omitted. `port` snapshots itself (its pointer latch), restored into the existing instance.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['random', 'device']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   private address(): number {

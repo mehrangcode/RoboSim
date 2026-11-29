@@ -1,4 +1,5 @@
 import type { MnaStamper, NetId } from './contracts.js';
+import { captureFields, restoreFields } from './state.js';
 
 /** A device's register space as seen through its bus (Tier C). */
 export interface RegisterSpace {
@@ -19,6 +20,19 @@ export class RegisterPort {
     private readonly space: RegisterSpace,
     private readonly next: (register: number) => number = (r) => (r + 1) & 0xff,
   ) {}
+
+  /**
+   * Keyframe state (IT-9, ADR-027): the pointer latch is the only mutable data. `space` and `next` are
+   * closures over the owning device and a pure increment, recreated identically by a fresh build, so
+   * they are omitted rather than walked.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['space', 'next']);
+  }
+
+  restoreState(state: Record<string, unknown>): void {
+    restoreFields(this, state);
+  }
 
   /** Register the next access will use. */
   get register(): number {

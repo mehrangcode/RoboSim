@@ -1,7 +1,14 @@
 import { validateManifest, type ComponentDefinition, type I2cDevice } from '@robosim/sim-core';
 import { TestArena, bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { REG, definition, manifest, measurementTimingBudgetUs, type Vl53l0xState } from './index.js';
+import {
+  REG,
+  definition,
+  manifest,
+  measurementTimingBudgetUs,
+  type Vl53l0x,
+  type Vl53l0xState,
+} from './index.js';
 
 /** Bus access as the Pololu library performs it (Wire transactions on the device). */
 function lib(dev: I2cDevice, now: () => number) {
@@ -201,6 +208,26 @@ describe('sensor.vl53l0x', () => {
     b.run(0.001);
     expect(b.volts('tof.gpio1')).toBeCloseTo(5, 1);
     expect(b.state<Vl53l0xState>('tof').mode).toBe('continuous');
+  });
+
+  it('snapshots its register pages and ranging schedule, omitting closures, and restores in place', () => {
+    const { b, init } = ranger();
+    init();
+    const source = b.models['tof'] as Vl53l0x;
+    const snap = source.snapshotState();
+    // A bare walk of a live model refuses `random` and `device`; the adapter omits them.
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('random');
+    expect(Object.keys(snap)).not.toContain('device');
+
+    const fresh = ranger();
+    fresh.init();
+    fresh.io.w(REG.I2C_SLAVE_DEVICE_ADDRESS, 0x30); // a different address…
+    const target = fresh.b.models['tof'] as Vl53l0x;
+    const before = target.snapshot();
+    target.restoreState(snap);
+    expect(target.snapshot().address).toBe(source.snapshot().address);
+    expect(target.snapshot().address).not.toBe(before.address);
   });
 
   it('takes a new address until reset', () => {

@@ -64,6 +64,7 @@
     "zoomFit": "Zoom to fit",
     "runHelp": "Running: press buttons and switches on the parts, click a knob or sensor to adjust it · Stop to edit the circuit",
     "viewHelp": "View only: editing needs a larger screen",
+    "historyHelp": "Viewing a past moment. Go back to live or resume from here to interact with the circuit.",
     "damaged": "damaged",
     "minimap": "Circuit overview: click or drag to move the view",
     "minimapToggle": "Show or hide the overview (M)",
@@ -555,5 +556,35 @@
       "cancel": "Cancel",
       "ready": "Paused before the damage. Press Run to watch it happen."
     }
+  },
+  "timeline": {
+    "label": "Run timeline",
+    "seconds": "{value} s",
+    "status": {
+      "live": "Live",
+      "preview": "Previewing {time}",
+      "seeking": "Rebuilding the exact state at {time}…",
+      "past": "Viewing the past (t = {time})"
+    },
+    "seekingProgress": "Rebuilding the exact state at {time}… {percent}%",
+    "progressLabel": "Rebuilding the exact state: {percent}%",
+    "slow": "Slow seek: about {estimate}",
+    "cancel": "Cancel",
+    "backToLive": "Back to live",
+    "fork": "Resume from here",
+    "stepBack1": "Back 1 slice",
+    "stepForward1": "Forward 1 slice",
+    "stepBack10": "Back 10 ms",
+    "stepForward10": "Forward 10 ms",
+    "stepBack1000": "Back 1 s",
+    "stepForward1000": "Forward 1 s",
+    "shortBack1000": "−1 s",
+    "shortBack10": "−10 ms",
+    "shortBack1": "−1 slice",
+    "shortForward1": "+1 slice",
+    "shortForward10": "+10 ms",
+    "shortForward1000": "+1 s",
+    "markerDamage": "Damage at {time}",
+    "markerFinding": "Finding at {time}"
   }
 }

@@ -163,7 +163,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  planck@1.5.0: 9f172e29dd1beb065ecd303bc13a4c1788ee204097a4deb0b519440405a7e681
+  planck@1.5.0: ab4113a27576f57cc2a1c7a278b8e132fe271cbe680578f031a1610f375d86b3
 
 importers:
 
@@ -2203,7 +2203,7 @@ importers:
     dependencies:
       planck:
         specifier: 1.5.0
-        version: 1.5.0(patch_hash=9f172e29dd1beb065ecd303bc13a4c1788ee204097a4deb0b519440405a7e681)(stage-js@1.0.2)
+        version: 1.5.0(patch_hash=ab4113a27576f57cc2a1c7a278b8e132fe271cbe680578f031a1610f375d86b3)(stage-js@1.0.2)
     devDependencies:
       '@robosim/config':
         specifier: workspace:*
@@ -8880,7 +8880,7 @@ snapshots:
       sonic-boom: 4.2.1
       thread-stream: 4.2.0
 
-  planck@1.5.0(patch_hash=9f172e29dd1beb065ecd303bc13a4c1788ee204097a4deb0b519440405a7e681)(stage-js@1.0.2):
+  planck@1.5.0(patch_hash=ab4113a27576f57cc2a1c7a278b8e132fe271cbe680578f031a1610f375d86b3)(stage-js@1.0.2):
     dependencies:
       stage-js: 1.0.2
 

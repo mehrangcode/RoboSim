@@ -92,6 +92,69 @@ export class SafetyMonitor implements SliceObserver {
     return sortFindings([...this.latched.values()]);
   }
 
+  /**
+   * In-worker checkpoint state (IT-9, ADR-027): plain data only — the rule closures and damage
+   * listeners are fresh-instance wiring and are never captured. `since`, `latched`, `lastRun` and the
+   * not-yet-latched `open` conditions are deep-copied as data: conditions are plain objects (their
+   * optional `damage` and `params` too), so duplicating `open` entries that share objects with
+   * `lastRun` is exact for everything `pending()` reads. Pure read; a snapshot seeds any number of
+   * isolated restores.
+   */
+  snapshotState(): unknown {
+    return cloneData({
+      since: [...this.since],
+      latched: [...this.latched],
+      lastRun: [...this.lastRun].map(([id, run]) => [id, { time: run.time, conditions: run.conditions }]),
+      open: [...this.open],
+    });
+  }
+
+  restoreState(state: unknown): void {
+    const s = asRecord(state, 'SafetyMonitor');
+    const since = asEntries(s['since'], 'since');
+    const latched = asEntries(s['latched'], 'latched');
+    const lastRun = asEntries(s['lastRun'], 'lastRun');
+    const open = asEntries(s['open'], 'open');
+    const sinceMap = new Map<string, number>();
+    for (const [key, value] of since) {
+      if (typeof value !== 'number') throw new TypeError(`SafetyMonitor: corrupt since '${key}'`);
+      sinceMap.set(key, value);
+    }
+    const latchedMap = new Map<string, Finding>();
+    for (const [key, value] of latched) {
+      if (!isPlainObject(value) || typeof value['ruleId'] !== 'string') {
+        throw new TypeError(`SafetyMonitor: corrupt latch '${key}'`);
+      }
+      latchedMap.set(key, cloneData(value) as unknown as Finding);
+    }
+    const lastRunMap = new Map<string, { time: number; conditions: readonly Condition[] }>();
+    for (const [key, value] of lastRun) {
+      if (
+        !isPlainObject(value) ||
+        typeof value['time'] !== 'number' ||
+        !Array.isArray(value['conditions']) ||
+        value['conditions'].some((c) => !isPlainObject(c) || typeof c['key'] !== 'string')
+      ) {
+        throw new TypeError(`SafetyMonitor: corrupt lastRun '${key}'`);
+      }
+      lastRunMap.set(key, { time: value['time'], conditions: cloneData(value['conditions']) as Condition[] });
+    }
+    const openMap = new Map<string, Condition>();
+    for (const [key, value] of open) {
+      if (!isPlainObject(value) || value['key'] !== key)
+        throw new TypeError(`SafetyMonitor: corrupt open '${key}'`);
+      openMap.set(key, cloneData(value) as unknown as Condition);
+    }
+    // Everything validated: apply in place, listeners untouched.
+    this.since.clear();
+    for (const [key, value] of sinceMap) this.since.set(key, value);
+    this.latched.clear();
+    for (const [key, value] of latchedMap) this.latched.set(key, value);
+    this.lastRun.clear();
+    for (const [key, value] of lastRunMap) this.lastRun.set(key, value);
+    this.open = openMap;
+  }
+
   private latch(c: Condition, ctx: SliceContext, since: number): void {
     const { key: _key, sustainS: _sustain, damage, ...rest } = c;
     const f: Finding = { ...rest, kind: 'runtime' };
@@ -116,4 +179,38 @@ export class SafetyMonitor implements SliceObserver {
     }
     this.onFinding(f);
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function asRecord(state: unknown, what: string): Record<string, unknown> {
+  if (!isPlainObject(state)) throw new TypeError(`${what}: corrupt checkpoint state`);
+  return state;
+}
+
+function asEntries(value: unknown, what: string): [string, unknown][] {
+  if (!Array.isArray(value)) throw new TypeError(`SafetyMonitor: corrupt ${what} state`);
+  return value.map((row) => {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string') {
+      throw new TypeError(`SafetyMonitor: corrupt ${what} entry`);
+    }
+    return [row[0], row[1]];
+  });
+}
+
+/** Deep copy of plain checkpoint data; refuses anything that is not data (no functions, no class instances). */
+function cloneData<T>(value: T): T {
+  if (typeof value === 'function') throw new TypeError('checkpoint state must not hold functions');
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((entry) => cloneData(entry)) as T;
+  if (!isPlainObject(value)) throw new TypeError('checkpoint state must be plain data');
+  const copy: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    copy[key] = cloneData(entry);
+  }
+  return copy as T;
 }

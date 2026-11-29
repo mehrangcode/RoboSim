@@ -1,3 +1,5 @@
+import { captureFields, restoreFields } from '@robosim/sim-core';
+
 /** SSD1306 128×64 OLED controller (Solomon Systech datasheet rev 1.1), as seen over I²C. */
 export const OLED_WIDTH = 128;
 export const OLED_HEIGHT = 64;
@@ -74,6 +76,19 @@ export class Ssd1306 {
   private dataMode = false;
   private command: number | null = null;
   private args: number[] = [];
+
+  /**
+   * Keyframe state (IT-9, ADR-027): GDDRAM, settings, scroll state and the transfer parser are plain
+   * data the walker copies; restore writes the existing chip in place because the module model holds
+   * this one object.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this);
+  }
+
+  restoreState(state: Record<string, unknown>): void {
+    restoreFields(this, state);
+  }
 
   beginTransfer(): void {
     this.expectControl = true;

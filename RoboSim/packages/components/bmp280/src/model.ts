@@ -1,6 +1,8 @@
 import {
   RegisterPort,
+  captureFields,
   dmath,
+  restoreFields,
   stampPullUp,
   type ComponentIO,
   type ComponentModel,
@@ -210,6 +212,20 @@ export class Bmp280 implements ComponentModel<Bmp280Props, Bmp280State> {
       temperatureC: this.inputs.temperatureC,
       pressurePa: this.truePressure(),
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): registers, conversion schedule, filter state and the SPI frame are
+   * mutable and walked; `random` closes over the per-component Prng and the I²C/SPI device facades over
+   * this model — deterministic bindings `init` recreates on a fresh build (the Prng itself is restored in
+   * place), so they are omitted. `port` snapshots itself (its pointer latch), restored in place.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['random', 'i2cDevice', 'spiDevice']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   /** International standard atmosphere: pressure at the sensor's altitude (Pa). */

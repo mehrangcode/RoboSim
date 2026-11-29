@@ -37,6 +37,10 @@ function rail(id: string, volts: number, ohms: number, maxCurrentMa: number): Co
         step: () => undefined,
         faults: () => [],
         snapshot: () => null,
+        snapshotState: () => null,
+        restoreState: (state) => {
+          if (state !== null) throw new TypeError('Unexpected board rail checkpoint state');
+        },
       };
     },
   };

@@ -14,6 +14,7 @@ import type {
   PinEdge,
   PinElectrical,
   PwmOutput,
+  ReactiveState,
   WorldModel,
 } from './contracts.js';
 import {
@@ -22,11 +23,14 @@ import {
   MnaCircuit,
   WeightedSolution,
   ZERO_SOLUTION,
+  restoreSolution,
   shapeOf,
+  snapshotSolution,
 } from './mna/circuit.js';
 import { phaseAveragedPower, type PartTerminal } from './measure.js';
 import { OWNER_MCU, OWNER_PROBE } from './mna/ledger.js';
 import { Prng } from './prng.js';
+import { captureFields, isRestorable, restoreFields, type Restorable } from './state.js';
 
 /** MCU ↔ component bus exchange period (Technical Design §5.3). */
 export const SLICE_S = 0.001;
@@ -80,7 +84,7 @@ export interface SliceContext {
 }
 
 /** Hook for per-slice consumers: runtime safety rules (§5.6), success conditions (§5.7), tracing. */
-export interface SliceObserver {
+export interface SliceObserver extends Partial<Restorable> {
   afterSlice(ctx: SliceContext): void;
   /**
    * The observer only reads (an instrument, ADR-026): it never changes the run, so replays and time
@@ -150,6 +154,28 @@ class SimulationIO implements ComponentIO {
   }
 }
 
+function findOwnedField(root: object, target: object): readonly string[] | null {
+  const visited = new Set<object>();
+  function visit(value: object): readonly string[] | null {
+    if (visited.has(value)) return null;
+    visited.add(value);
+    const fields = Object.getOwnPropertyDescriptors(value);
+    for (const [key, field] of Object.entries(fields)) {
+      if (field.enumerable && 'value' in field && field.value === target) return [key];
+    }
+    for (const [key, field] of Object.entries(fields)) {
+      const nested: unknown = field.value;
+      if (!field.enumerable || !nested || typeof nested !== 'object') continue;
+      const prototype = Object.getPrototypeOf(nested);
+      if (prototype !== Object.prototype && prototype !== null && !Array.isArray(nested)) continue;
+      const tail = visit(nested);
+      if (tail) return [key, ...tail];
+    }
+    return null;
+  }
+  return visit(root);
+}
+
 /**
  * Fixed-slice simulation loop (Technical Design §5.3). Time is an integer slice counter, so results
  * never depend on wall-clock or float drift; pacing against real time lives in {@link Pacer}.
@@ -185,6 +211,8 @@ export class Simulation {
   private readonly bus: McuBus | null;
   private readonly world: WorldModel | null;
   private readonly components: readonly ComponentInstance[];
+  private readonly randomByPart = new Map<string, Prng>();
+  private i2c: I2cRouter | null = null;
   private readonly observers: SliceObserver[] = [];
   private readonly substepObservers: SubstepObserver[] = [];
   private readonly io: ComponentIO;
@@ -232,6 +260,7 @@ export class Simulation {
       if (ids.has(c.id)) throw new Error(`Duplicate component id '${c.id}'`);
       ids.add(c.id);
       const rng = root.fork(c.id);
+      this.randomByPart.set(c.id, rng);
       const ctx: ModelContext = {
         id: c.id,
         net: (pin) => {
@@ -302,7 +331,10 @@ export class Simulation {
         return null;
       },
     };
-    if (i2c.length > 0) core.attachI2c?.(new I2cRouter(i2c, ctx));
+    if (i2c.length > 0) {
+      this.i2c = new I2cRouter(i2c, ctx);
+      core.attachI2c?.(this.i2c);
+    }
     if (spi.length > 0) core.attachSpi?.(new SpiRouter(spi, ctx));
   }
 
@@ -490,6 +522,135 @@ export class Simulation {
       const i = this.observers.indexOf(o);
       if (i >= 0) this.observers.splice(i, 1);
     };
+  }
+
+  canSnapshot(): boolean {
+    return this.bus?.core.canSnapshot?.() ?? true;
+  }
+
+  snapshotState(): unknown {
+    if (!this.canSnapshot()) throw new Error('The MCU has opaque pending work');
+    return this.captureCheckpoint();
+  }
+
+  private captureCheckpoint() {
+    const solutions: unknown[] = [];
+    const solutionIds = new Map<MnaSolution, number>();
+    const saveSolution = (solution: MnaSolution): number => {
+      const index = solutionIds.get(solution);
+      if (index !== undefined) return index;
+      const next = solutions.length;
+      solutions.push(snapshotSolution(solution));
+      solutionIds.set(solution, next);
+      return next;
+    };
+    const core = this.bus?.core;
+    if (core && !isRestorable(core)) throw new Error('MCU has no checkpoint adapter');
+    if (this.world && !isRestorable(this.world)) throw new Error('World has no checkpoint adapter');
+    return {
+      fields: captureFields({
+        sliceCount: this.sliceCount,
+        poweredOn: this.poweredOn,
+        dirty: this.dirty,
+        hNext: this.hNext,
+        bisecting: this.bisecting,
+        edgeDriven: this.edgeDriven,
+        edgeLevel: this.edgeLevel,
+        edgesUsed: this.edgesUsed,
+        envMin: this.envMin,
+        envMax: this.envMax,
+        envelopeValid: this.envelopeValid,
+        nowS: this.nowS,
+        stats: this.stats,
+        sliceEdges: this.sliceEdges,
+        emittedEdges: this.emittedEdges,
+        unsettledSlice: this.unsettledSlice,
+        lastDriven: this.lastDriven,
+      }),
+      solutions,
+      solution: saveSolution(this.solution),
+      published: saveSolution(this.published),
+      startSolution: this.startSolution && saveSolution(this.startSolution),
+      components: this.components.map(({ id, model }) => ({
+        id,
+        type: model.type,
+        state: isRestorable(model) ? model.snapshotState() : captureFields(model),
+        rng: this.partRandom(id).state(),
+      })),
+      circuit: this.circuit.exportState((reactive) => this.reactivePath(reactive)),
+      bus: this.bus?.snapshotState() ?? null,
+      mcu: isRestorable(core) ? core.snapshotState() : null,
+      i2c: this.i2c?.snapshotState() ?? null,
+      world: isRestorable(this.world) ? this.world.snapshotState() : null,
+      observers: this.checkpointObservers().map((o) => o.snapshotState()),
+    };
+  }
+
+  restoreState(state: unknown): void {
+    const checkpoint = state as ReturnType<Simulation['captureCheckpoint']>;
+    if (checkpoint.components.length !== this.components.length)
+      throw new Error('Checkpoint has a different component layout');
+    const observers = this.checkpointObservers();
+    if (observers.length !== checkpoint.observers.length)
+      throw new Error('Checkpoint has a different observer layout');
+    for (const [i, { id, model }] of this.components.entries()) {
+      const part = checkpoint.components[i];
+      if (!part || part.id !== id || part.type !== model.type)
+        throw new Error(`Checkpoint component mismatch at ${id}`);
+      if (isRestorable(model)) model.restoreState(part.state);
+      else restoreFields(model, part.state as Record<string, unknown>);
+      this.partRandom(id).setState(part.rng);
+    }
+    restoreFields(this, checkpoint.fields);
+    this.circuit.importState(checkpoint.circuit, (path) => this.resolveReactive(path));
+    const solutions = checkpoint.solutions.map(restoreSolution);
+    const solutionAt = (index: number): MnaSolution => {
+      const solution = solutions[index];
+      if (!solution) throw new RangeError(`Missing checkpoint solution ${index}`);
+      return solution;
+    };
+    this.solution = solutionAt(checkpoint.solution);
+    this.published = solutionAt(checkpoint.published);
+    this.startSolution = checkpoint.startSolution === null ? null : solutionAt(checkpoint.startSolution);
+    if (this.bus && isRestorable(this.bus.core)) {
+      this.bus.restoreState(checkpoint.bus);
+      this.bus.core.restoreState(checkpoint.mcu);
+    } else if (checkpoint.bus !== null) throw new Error('Checkpoint has a different MCU layout');
+    if (this.i2c && checkpoint.i2c) this.i2c.restoreState(checkpoint.i2c);
+    if (isRestorable(this.world)) this.world.restoreState(checkpoint.world);
+    else if (checkpoint.world !== null) throw new Error('Checkpoint has a different world layout');
+    observers.forEach((observer, i) => observer.restoreState(checkpoint.observers[i]));
+  }
+
+  private partRandom(id: string): Prng {
+    const rng = this.randomByPart.get(id);
+    if (!rng) throw new Error(`Missing checkpoint random stream for ${id}`);
+    return rng;
+  }
+
+  private checkpointObservers(): (SliceObserver & Restorable)[] {
+    return this.observers.filter((o): o is SliceObserver & Restorable => !o.viewOnly && isRestorable(o));
+  }
+
+  private reactivePath(state: ReactiveState): string {
+    for (const { id, model } of this.components) {
+      const path = findOwnedField(model, state);
+      if (path) return JSON.stringify([id, ...path]);
+    }
+    throw new Error('Checkpoint reactive state is not owned by a component');
+  }
+
+  private resolveReactive(ref: string): ReactiveState {
+    const [id, ...path] = JSON.parse(ref) as string[];
+    let value: unknown = id === undefined ? undefined : this.byId.get(id)?.model;
+    for (const key of path) {
+      if (!value || typeof value !== 'object' || !Object.hasOwn(value, key))
+        throw new Error(`Missing checkpoint reactive state ${ref}`);
+      value = (value as Record<string, unknown>)[key];
+    }
+    if (!value || typeof value !== 'object' || !('volts' in value) || !('amps' in value))
+      throw new Error(`Missing checkpoint reactive state ${ref}`);
+    return value as ReactiveState;
   }
 
   /** CPU cycle at the start of `slice`. */

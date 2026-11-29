@@ -4,6 +4,14 @@ import type { Level } from '@robosim/sim-core';
 import { BlackBox } from './blackbox.js';
 import { ENGINE_VERSION } from './engine-version.js';
 import { InputLogger, type LiveInput } from './input-log.js';
+import {
+  KEYFRAME_QUIESCENT_RETRIES,
+  KeyframeStore,
+  captureKeyframe,
+  keyframingSupported,
+  restoreKeyframe,
+  type Keyframe,
+} from './keyframes.js';
 import { MeasureHub, ScopeRecorder, resolvePoint } from './measure.js';
 import { MAX_METER_PROBES, MAX_SCOPE_CHANNELS } from './protocol.js';
 import type {
@@ -42,6 +50,11 @@ const FAST_FORWARD_MAX_PER_TICK = 2000;
 export interface SimHostOptions {
   /** Publish snapshots through a shared buffer (needs cross-origin isolation); else transfer them. */
   readonly shared?: boolean;
+  /** Profiling needs a wall clock separate from an injected pacer clock. */
+  readonly checkpointProfile?: {
+    readonly now: () => number;
+    readonly record: (captureMs: number, bytes: number, retainedBytes: number) => void;
+  };
 }
 
 interface Run {
@@ -73,6 +86,24 @@ interface Run {
   readonly blackbox: BlackBox;
   /** Unpaced run to this slice before waiting paused (`load.fastForwardTo`), or null. */
   fastForward: { readonly from: number; readonly to: number } | null;
+  /** In-memory checkpoints of the run (IT-9); never posted, never persisted. */
+  keyframes: KeyframeStore;
+  /** Slice the next keyframe capture is due at. */
+  nextKeyframeDue: number;
+  /** Keyframing failed or is unsupported on this run: seeks fall back to replay. */
+  keyframesDisabled: boolean;
+}
+
+/** A cooperative exact seek in flight (IT-9), superseded by any newer timeline operation. */
+interface SeekJob {
+  readonly generation: number;
+  readonly target: number;
+  stage: 'build' | 'step' | 'settled';
+  view: Run | null;
+  keyframe: Keyframe | null;
+  /** Slice the stepping started from (progress base). */
+  fromSlice: number;
+  readonly startWall: number;
 }
 
 /**
@@ -102,6 +133,12 @@ export class SimHost {
   /** Loads so far: an `energy` message names the run it reports. */
   private loadSession = 0;
   private lastEnergyWall = -Infinity;
+  /** IT-9 timeline state: the parked live run is `this.run`; the view (if any) is `this.seek?.view`. */
+  private seek: SeekJob | null = null;
+  /** Generation of the current view; stale frames and answers from older generations are dropped. */
+  private viewGeneration = 0;
+  /** Generation counter; every accepted seek bumps it. */
+  private seekCounter = 0;
   /** Ohmmeter of the document last measured without a run. */
   private staticOhms: {
     key: string;
@@ -112,7 +149,7 @@ export class SimHost {
   constructor(
     private readonly post: (msg: WorkerToMain, transfer?: ArrayBuffer[]) => void,
     private readonly now: () => number,
-    options: SimHostOptions = {},
+    private readonly options: SimHostOptions = {},
   ) {
     this.shared = options.shared ?? false;
   }
@@ -138,6 +175,7 @@ export class SimHost {
         case 'speed':
           this.speed = msg.value;
           this.run?.pacer.setSpeed(msg.value);
+          this.view()?.pacer.setSpeed(msg.value);
           break;
         case 'input':
           this.input({ kind: 'component', componentId: msg.componentId, name: msg.name, value: msg.value });
@@ -148,6 +186,7 @@ export class SimHost {
         case 'probe':
           this.probePins = msg.pins?.length ? msg.pins.slice(0, MAX_PROBE_PINS) : null;
           if (this.run) this.startProbe(this.run);
+          if (this.view()) this.startProbe(this.view() as Run);
           this.publish(true);
           break;
         case 'measure':
@@ -159,16 +198,19 @@ export class SimHost {
           else this.measureProbes.delete(msg.channel);
           this.measureSession++;
           this.run?.measure.set(msg.channel, this.measureProbes.get(msg.channel) ?? null);
+          this.view()?.measure.set(msg.channel, this.measureProbes.get(msg.channel) ?? null);
           this.publish(true);
           break;
         case 'energy':
           this.energyOn = msg.on;
           this.run?.measure.setEnergy(msg.on);
+          this.view()?.measure.setEnergy(msg.on);
           this.publish(true);
           break;
         case 'scopeFine':
           this.scopeFine = msg.on;
           this.run?.measure.setFine(msg.on);
+          this.view()?.measure.setFine(msg.on);
           this.publish(true);
           break;
         case 'ohms': {
@@ -186,39 +228,75 @@ export class SimHost {
           break;
         }
         case 'exportLog':
-          if (this.run)
-            this.post({
-              type: 'inputLog',
-              log: {
-                engineVersion: ENGINE_VERSION,
-                ...this.run.source,
-                seed: this.run.seed,
-                entries: [...this.run.logger.entries],
-                endSlice: this.run.scenario.circuit.sim.slice,
-              },
-            });
+          if (this.run) this.post({ type: 'inputLog', log: this.exportLogOf(this.run) });
+          break;
+        case 'seek':
+          this.seekTo(msg.slice);
+          break;
+        case 'seekLive':
+          this.seekLive();
+          break;
+        case 'fork':
+          this.fork();
           break;
       }
     });
+  }
+
+  /** The active run: the exact view once settled, else the parked live run. */
+  private active(): Run | null {
+    return this.view() ?? this.run;
+  }
+
+  private view(): Run | null {
+    return this.seek?.stage === 'settled' ? this.seek.view : null;
+  }
+
+  private exportLogOf(run: Run) {
+    return {
+      engineVersion: ENGINE_VERSION,
+      ...run.source,
+      seed: run.seed,
+      entries: [...run.logger.entries],
+      endSlice: run.scenario.circuit.sim.slice,
+      ...(run.logger.forkOf ? { forkOf: run.logger.forkOf } : {}),
+    };
   }
 
   /** Called by the worker loop (~every 16 ms). */
   tick(): void {
     this.guard(() => {
       const run = this.run;
-      if (run?.fastForward) {
-        this.fastForwardChunk(run, run.fastForward);
+      const seek = this.seek;
+      if (seek && seek.stage !== 'settled') {
+        this.seekChunk(seek);
         return;
       }
-      if (run && this.running) {
-        run.pacer.tick();
+      if (run?.fastForward) {
+        this.fastForwardChunk(run, run.fastForward);
+        this.maybeCaptureKeyframe(run);
+        return;
+      }
+      const active = this.active();
+      if (active && this.running) {
+        active.pacer.tick();
+        const view = this.view();
+        if (view && run && view.scenario.circuit.sim.slice >= run.scenario.circuit.sim.slice) {
+          // Playback of the recorded inputs reaches the parked live end: the view stops there.
+          this.running = false;
+          view.pacer.pause();
+          this.publish(true);
+          return;
+        }
         // The pacer stops on the decisive slice (stopWhen); mirror that as a paused run.
-        if (run.scenario.challenge?.isDecided) {
+        if (!view && run?.scenario.challenge?.isDecided) {
           this.running = false;
           this.publish(true);
           return;
         }
       }
+      // Keyframes capture only the live run, never a view (IT-9).
+      if (run && !this.view()) this.maybeCaptureKeyframe(run);
       this.publish(false);
     });
   }
@@ -235,25 +313,35 @@ export class SimHost {
 
   private input(input: LiveInput): void {
     if (!this.run) return;
+    // Inputs are blocked while a past view is shown or being built (IT-9); the UI hides them anyway.
+    if (this.seek) return;
     this.run.logger.live(input);
     if (!this.running) this.publish(true);
   }
 
-  private load(
+  /** The run source a loaded run rebuilds from (reset, seek views, forks). */
+  private static sourceOf(source: Run['source']): RunSource {
+    return source.scenario
+      ? { scenario: source.scenario }
+      : { project: source.project, firmware: source.firmware };
+  }
+
+  /**
+   * A full harness around a freshly built scenario: input logger (last observer), black box,
+   * measurement channel with the current subscriptions, pacer, UART wiring and keyframe store.
+   * `appliedCursor` is the checkpoint cursor of a seek view (IT-9): inputs before it are baked into
+   * the restored state, so the logger must not re-apply them.
+   */
+  private harness(
     source: RunSource,
     seed: number,
     replay: readonly InputLogEntry[],
-    fastForwardTo?: number,
-  ): void {
-    this.run?.probe?.recorder.stop();
-    this.run?.blackbox.dispose();
-    this.run = null;
-    this.running = false;
+    appliedCursor = 0,
+    encoder?: SnapshotEncoder,
+  ): Run {
     const scenario = buildRun(source, seed);
-    const logger = new InputLogger(scenario, replay);
+    const logger = new InputLogger(scenario, replay, appliedCursor);
     // Instruments observe before the logger, which must stay last: replayed inputs land where live ones did.
-    this.loadSession++;
-    this.lastEnergyWall = -Infinity;
     const blackbox = new BlackBox(scenario);
     scenario.circuit.sim.addObserver(blackbox);
     const measure = new MeasureHub(scenario);
@@ -274,7 +362,9 @@ export class SimHost {
       scenario,
       pacer,
       logger,
-      encoder: new SnapshotEncoder(),
+      // Views of one load share the live run's encoder: the dictionary is append-only, so frames of
+      // either scenario decode with the same table and no dictionary is ever re-sent.
+      encoder: encoder ?? new SnapshotEncoder(),
       writer: null,
       serialOut: [],
       sentFindings: 0,
@@ -284,7 +374,10 @@ export class SimHost {
       measure,
       ohmmeter: null,
       blackbox,
-      fastForward: fastForwardTo && fastForwardTo > 0 ? { from: 0, to: Math.floor(fastForwardTo) } : null,
+      fastForward: null,
+      keyframes: new KeyframeStore(),
+      nextKeyframeDue: KeyframeStore.dueAfter(0),
+      keyframesDisabled: false,
     };
     const uart = scenario.scene.serial ? scenario.circuit.sim.mcu?.uart(0) : undefined;
     uart?.onData((bytes) => {
@@ -294,16 +387,39 @@ export class SimHost {
       if (last?.slice === slice && last.baud === baud) last.bytes.push(...bytes);
       else run.serialOut.push({ slice, baud, bytes: [...bytes] });
     });
+    return run;
+  }
+
+  private disposeRun(run: Run): void {
+    run.probe?.recorder.stop();
+    run.blackbox.dispose();
+  }
+
+  private load(
+    source: RunSource,
+    seed: number,
+    replay: readonly InputLogEntry[],
+    fastForwardTo?: number,
+  ): void {
+    this.cancelSeek();
+    if (this.run) this.disposeRun(this.run);
+    this.run = null;
+    this.running = false;
+    this.loadSession++;
+    this.lastEnergyWall = -Infinity;
+    const run = this.harness(source, seed, replay);
+    run.fastForward = fastForwardTo && fastForwardTo > 0 ? { from: 0, to: Math.floor(fastForwardTo) } : null;
     this.run = run;
     this.lastFrameSim = 0;
     this.post({
       type: 'loaded',
-      scene: scenario.scene,
+      scene: run.scenario.scene,
       seed,
       engineVersion: ENGINE_VERSION,
       replaying: replay.length,
     });
     this.startProbe(run);
+    this.postTimeline(run);
     if (run.fastForward) this.post({ type: 'progress', done: 0, total: run.fastForward.to });
     this.publish(true);
   }
@@ -409,10 +525,28 @@ export class SimHost {
     if (!run) return;
     if (action === 'reset') {
       // Reset starts a fresh live run; replaying a log is an explicit `load`.
-      const { scenario, project, firmware } = run.source;
-      this.load(scenario ? { scenario } : { project, firmware }, run.seed, []);
+      this.load(SimHost.sourceOf(run.source), run.seed, []);
       return;
     }
+    const view = this.view();
+    if (view) {
+      // Past-view controls (IT-9): `run` is paced playback of the recorded inputs, capped at the
+      // parked live end; playback never truncates anything — only `fork` does.
+      if (action === 'run') {
+        this.running = true;
+        view.pacer.start();
+      } else if (action === 'pause') {
+        this.running = false;
+        view.pacer.pause();
+      } else {
+        const end = run.scenario.circuit.sim.slice;
+        const sim = view.scenario.circuit.sim;
+        sim.run(Math.max(0, Math.min(10, end - sim.slice)));
+      }
+      this.publish(true);
+      return;
+    }
+    if (this.seek) this.cancelSeek(); // a control supersedes a seek in flight
     const ff = run.fastForward;
     if (ff) {
       // Any control ends a fast-forward where it is; the run then waits paused (or runs on).
@@ -436,11 +570,235 @@ export class SimHost {
     this.publish(true);
   }
 
-  private publish(force: boolean): void {
+  // ---- IT-9 time travel (TD §18.9) ----
+
+  private postTimeline(run: Run): void {
+    this.post({
+      type: 'timeline',
+      endSlice: run.scenario.circuit.sim.slice,
+      keyframes: run.keyframes.slices,
+    });
+  }
+
+  /** Cancels a seek in flight or drops a settled view, posting a cancelled progress when needed. */
+  private cancelSeek(): void {
+    const seek = this.seek;
+    if (!seek) return;
+    this.seek = null;
+    if (seek.stage === 'build') return; // nothing was posted for this seek yet
+    const sim = (seek.view ?? this.run)?.scenario.circuit.sim;
+    this.post({
+      type: 'progress',
+      task: 'seek',
+      done: sim ? Math.max(0, sim.slice - seek.fromSlice) : 0,
+      total: Math.max(1, seek.target - seek.fromSlice),
+      cancelled: true,
+    });
+    if (seek.view) this.disposeRun(seek.view);
+  }
+
+  /**
+   * Exact seek to `slice` (IT-9): parks the live run untouched and steps a separate, restored
+   * scenario to the target cooperatively. The nearest keyframe at or before the target shortens the
+   * re-simulation; without one (or when keyframing is unavailable) it replays from slice 0.
+   */
+  private seekTo(slice: number): void {
     const run = this.run;
+    if (!run) return;
+    if (run.fastForward) {
+      // A seek supersedes a fast-forward where it is.
+      const ff = run.fastForward;
+      run.fastForward = null;
+      this.post({
+        type: 'progress',
+        done: run.scenario.circuit.sim.slice - ff.from,
+        total: ff.to - ff.from,
+        cancelled: true,
+      });
+    }
+    if (this.running) {
+      this.running = false;
+      run.pacer.pause();
+    }
+    const end = run.scenario.circuit.sim.slice;
+    const target = Math.max(0, Math.min(Math.floor(slice), end));
+    this.cancelSeek();
+    if (target >= end) {
+      // The end of the run is what the parked live run already shows exactly.
+      run.writer = null; // a dropped view may have replaced the channel
+      this.post({ type: 'live', slice: end });
+      this.publish(true);
+      return;
+    }
+    const generation = ++this.seekCounter;
+    const keyframe = run.keyframesDisabled ? null : run.keyframes.atOrBefore(target);
+    this.seek = {
+      generation,
+      target,
+      stage: 'build',
+      view: null,
+      keyframe,
+      fromSlice: 0,
+      startWall: this.now(),
+    };
+  }
+
+  /** Back to the parked live endpoint; instant because the live run was never touched. */
+  private seekLive(): void {
+    const run = this.run;
+    if (!run || !this.seek) return;
+    this.cancelSeek();
+    run.writer = null; // re-announce the channel: a view may have replaced it
+    this.post({ type: 'live', slice: run.scenario.circuit.sim.slice });
+    this.publish(true);
+  }
+
+  /**
+   * Resume from here: the settled view becomes the live run. The input log is truncated after the
+   * viewed slice, keyframes and buffers of the discarded future go, instruments re-subscribe as on
+   * `load`, and the forked run resumes pacing immediately (US-SIM-13 AC3).
+   */
+  private fork(): void {
+    const run = this.run;
+    const view = this.view();
+    if (!run || !view) return;
+    const forkSlice = view.scenario.circuit.sim.slice;
+    const parentEndSlice = run.scenario.circuit.sim.slice;
+    view.logger.truncateAfter(forkSlice, parentEndSlice);
+    // The past is shared, so the live run's keyframes up to the fork stay valid for the forked run.
+    view.keyframes = run.keyframes;
+    view.keyframes.trimAfter(forkSlice);
+    view.nextKeyframeDue = KeyframeStore.dueAfter(forkSlice);
+    view.keyframesDisabled = run.keyframesDisabled;
+    // Drop the backlog the view accumulated while stepping: those events already went out when the
+    // original run passed these slices, and the client shows recorded history cut at the slice.
+    view.serialOut = [];
+    view.blackbox.drain();
+    view.ohmmeter = null;
+    this.disposeRun(run);
+    this.startProbe(view);
+    // The client cleared event state on the `live` message; force a full re-announcement.
+    view.sentFindings = -1;
+    view.sentFaults = '';
+    view.sentDamage = '';
+    view.writer = null;
+    this.seek = null;
+    this.run = view;
+    this.post({ type: 'live', slice: forkSlice, forked: true });
+    this.postTimeline(view);
+    this.running = true;
+    view.pacer.start();
+    this.publish(true);
+  }
+
+  /** One cooperative chunk of a seek in flight: build, restore, then unpaced stepping. */
+  private seekChunk(seek: SeekJob): void {
+    const run = this.run;
+    if (!run) {
+      this.seek = null;
+      return;
+    }
+    if (seek.stage === 'build') {
+      let view: Run;
+      try {
+        view = this.harness(
+          SimHost.sourceOf(run.source),
+          run.seed,
+          run.logger.entries,
+          seek.keyframe?.cursor ?? 0,
+          run.encoder,
+        );
+        if (seek.keyframe) {
+          restoreKeyframe(view.scenario, seek.keyframe);
+          view.logger.restoreCursor(seek.keyframe.cursor);
+        }
+      } catch (e) {
+        if (seek.keyframe) {
+          // An unsafe checkpoint: never publish it. Drop it and degrade this seek to replay.
+          run.keyframes.remove(seek.keyframe);
+          seek.keyframe = null;
+          this.postTimeline(run);
+          return;
+        }
+        this.seek = null;
+        throw e;
+      }
+      seek.view = view;
+      seek.stage = 'step';
+      seek.fromSlice = view.scenario.circuit.sim.slice;
+      if (seek.fromSlice < seek.target)
+        this.post({ type: 'progress', task: 'seek', done: 0, total: seek.target - seek.fromSlice });
+      return;
+    }
+    const view = seek.view;
+    if (!view) {
+      this.seek = null;
+      return;
+    }
+    const sim = view.scenario.circuit.sim;
+    const start = this.now();
+    const limit = Math.min(seek.target, sim.slice + FAST_FORWARD_MAX_PER_TICK);
+    while (sim.slice < limit && this.now() - start < FAST_FORWARD_CHUNK_MS)
+      sim.run(Math.min(FAST_FORWARD_STEP, limit - sim.slice));
+    if (sim.slice < seek.target) {
+      this.post({
+        type: 'progress',
+        task: 'seek',
+        done: sim.slice - seek.fromSlice,
+        total: seek.target - seek.fromSlice,
+      });
+      this.publish(false);
+      return;
+    }
+    // Arrived: the view becomes the active scenario and the exact frame goes out.
+    seek.stage = 'settled';
+    this.viewGeneration = seek.generation;
+    const ms = this.now() - seek.startWall;
+    const via = seek.keyframe ? 'keyframe' : 'replay';
+    this.post({ type: 'seeked', slice: seek.target, exact: true, via, ms, generation: seek.generation });
+    this.publish(true);
+  }
+
+  /**
+   * Keyframe capture of the live run at quiescent slice boundaries (IT-9): due every interval,
+   * retried while the MCU reports opaque pending work, skipped after the retry window. A failure
+   * degrades the run to replay seeks; it never fails the run itself.
+   */
+  private maybeCaptureKeyframe(run: Run): void {
+    if (run.keyframesDisabled) return;
+    const sim = run.scenario.circuit.sim;
+    if (sim.slice < run.nextKeyframeDue) return;
+    if (!keyframingSupported(run.scenario)) {
+      run.keyframesDisabled = true;
+      return;
+    }
+    if (sim.slice - run.nextKeyframeDue >= KEYFRAME_QUIESCENT_RETRIES) {
+      // Never quiescent in time: skip this period rather than capturing a non-exact state.
+      run.nextKeyframeDue = KeyframeStore.dueAfter(sim.slice);
+      return;
+    }
+    const canSnap = (sim as { canSnapshot?: () => boolean }).canSnapshot?.() ?? true;
+    if (!canSnap) return;
+    try {
+      const profile = this.options.checkpointProfile;
+      const start = profile?.now() ?? 0;
+      const keyframe = captureKeyframe(run.scenario, sim.slice, run.logger.cursor);
+      run.keyframes.add(keyframe);
+      if (profile) profile.record(profile.now() - start, keyframe.bytes, run.keyframes.bytes);
+      run.nextKeyframeDue = KeyframeStore.dueAfter(sim.slice);
+      this.postTimeline(run);
+    } catch {
+      run.keyframesDisabled = true;
+      this.postTimeline(run);
+    }
+  }
+
+  private publish(force: boolean): void {
+    const run = this.active();
     if (!run) return;
     const wall = this.now();
     if (!force && wall - this.lastFrameWall < FRAME_INTERVAL_MS) return;
+    const viewing = this.view() === run;
     const s = run.scenario;
     const sim = s.circuit.sim;
     const snap = sim.snapshot();
@@ -450,6 +808,75 @@ export class SimHost {
     this.lastFrameWall = wall;
     this.lastFrameSim = snap.simTime;
 
+    if (viewing) {
+      const findings = s.safety.findings();
+      const faults = snap.faults;
+      const damaged = damageView(s);
+      const faultsKey = JSON.stringify(faults);
+      const damageKey = JSON.stringify(damaged);
+      if (
+        findings.length !== run.sentFindings ||
+        faultsKey !== run.sentFaults ||
+        damageKey !== run.sentDamage
+      ) {
+        run.sentFindings = findings.length;
+        run.sentFaults = faultsKey;
+        run.sentDamage = damageKey;
+        this.post({
+          type: 'viewState',
+          generation: this.viewGeneration,
+          findings: findings.map(findingView),
+          faults,
+          damaged,
+        });
+      }
+      // Playback never appends to the parked run's instrument histories.
+      run.probe?.recorder.drain();
+      for (const [, recorder] of run.measure.channels()) recorder.drain(sim);
+      if (run.measure.energy?.pending) run.measure.energy.drain();
+      run.serialOut = [];
+      run.blackbox.drain();
+    } else {
+      this.postEvents(run, snap, force, wall);
+    }
+
+    const parts: Record<string, unknown> = {};
+    for (const c of snap.components) if (c.state !== null) parts[c.id] = c.state;
+    const hot: HotFrame = {
+      seq: ++this.seq,
+      simTime: snap.simTime,
+      rtf,
+      running: this.running,
+      parts,
+      pins: pinViews(s, ALL_MCU_PINS),
+      ...(s.world ? { robot: robotView(s) } : {}),
+      ...(s.world && s.arena?.obstacles?.some((o) => o.dynamic) ? { obstacles: obstacleViews(s) } : {}),
+      ...(s.challenge ? { challenge: challengeView(s.challenge.result(), s.arena) } : {}),
+      ...(viewing ? { view: this.viewGeneration } : {}),
+    };
+    const encoded = run.encoder.encode(hot);
+    if (encoded.delta) this.post({ type: 'dict', delta: encoded.delta });
+    if (this.shared) {
+      if (!run.writer || encoded.count > run.writer.capacity) {
+        run.writer = new SharedSnapshotWriter(Math.max(256, encoded.count * 2));
+        this.post({ type: 'channel', buffer: run.writer.buffer });
+      }
+      run.writer.write(encoded.count, encoded.values, encoded.tags);
+    } else {
+      const buffer = packSnapshot(encoded.count, encoded.values, encoded.tags);
+      this.post({ type: 'snapshot', buffer }, [buffer]);
+    }
+  }
+
+  /** Discrete state of one frame (IT-9: never posted for a view; see `publish`). */
+  private postEvents(
+    run: Run,
+    snap: ReturnType<Run['scenario']['circuit']['sim']['snapshot']>,
+    force: boolean,
+    wall: number,
+  ): void {
+    const s = run.scenario;
+    const sim = s.circuit.sim;
     // Events first: the UI merges them into the frame built from the snapshot that follows.
     const probe = run.probe;
     const until = sim.mcu?.cycle ?? 0;
@@ -540,32 +967,6 @@ export class SimHost {
     if (damageKey !== run.sentDamage) {
       run.sentDamage = damageKey;
       this.post({ type: 'damaged', damaged });
-    }
-
-    const parts: Record<string, unknown> = {};
-    for (const c of snap.components) if (c.state !== null) parts[c.id] = c.state;
-    const hot: HotFrame = {
-      seq: ++this.seq,
-      simTime: snap.simTime,
-      rtf,
-      running: this.running,
-      parts,
-      pins: pinViews(s, ALL_MCU_PINS),
-      ...(s.world ? { robot: robotView(s) } : {}),
-      ...(s.world && s.arena?.obstacles?.some((o) => o.dynamic) ? { obstacles: obstacleViews(s) } : {}),
-      ...(s.challenge ? { challenge: challengeView(s.challenge.result(), s.arena) } : {}),
-    };
-    const encoded = run.encoder.encode(hot);
-    if (encoded.delta) this.post({ type: 'dict', delta: encoded.delta });
-    if (this.shared) {
-      if (!run.writer || encoded.count > run.writer.capacity) {
-        run.writer = new SharedSnapshotWriter(Math.max(256, encoded.count * 2));
-        this.post({ type: 'channel', buffer: run.writer.buffer });
-      }
-      run.writer.write(encoded.count, encoded.values, encoded.tags);
-    } else {
-      const buffer = packSnapshot(encoded.count, encoded.values, encoded.tags);
-      this.post({ type: 'snapshot', buffer }, [buffer]);
     }
   }
 }

@@ -23,6 +23,7 @@ import {
   extent,
   measure,
   scopeRows,
+  scopeThrough,
   steps125,
   sweep,
   valueAt,
@@ -58,17 +59,24 @@ export function Oscilloscope({
   doc,
   scope,
   run,
+  throughSlice,
 }: {
   doc: ProjectDocument;
   scope: ScopeModel;
   run: 'none' | 'paused' | 'running';
+  throughSlice?: number | undefined;
 }) {
   const { t } = useTranslation();
   const fmt = useFormat();
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const width = useWidth(box);
-  const { settings, setSettings, buffer, version } = scope;
+  const { settings, setSettings, buffer: liveBuffer, version } = scope;
+  const buffer = useMemo(
+    () => (liveBuffer && throughSlice !== undefined ? scopeThrough(liveBuffer, throughSlice) : liveBuffer),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the buffer changes in place
+    [liveBuffer, throughSlice, version],
+  );
   const { channels, timebase, trigger } = settings;
   const span = timebase * DIVS_X;
   const [view, setView] = useState<View>({ follow: true });
@@ -81,10 +89,18 @@ export function Oscilloscope({
   // Live screen: follow the trigger; the sweep state carries over between renders (normal / single).
   const ext = buffer ? extent(buffer) : null;
   const trigCh = trigger.ch !== null && trigger.ch < channels.length ? trigger.ch : null;
-  const sw = buffer && view.follow && run !== 'none' ? sweep(buffer, trigCh, trigger, span, held) : null;
+  const sw =
+    buffer && throughSlice === undefined && view.follow && run !== 'none'
+      ? sweep(buffer, trigCh, trigger, span, held)
+      : null;
   if (sw && (sw.from !== held.from || sw.frozen !== held.frozen))
     setHeld({ ...held, from: sw.from, frozen: sw.frozen });
-  const from = view.follow ? (sw?.from ?? held.from ?? 0) : view.from;
+  const from =
+    throughSlice === undefined
+      ? view.follow
+        ? (sw?.from ?? held.from ?? 0)
+        : view.from
+      : Math.max(0, (ext?.to ?? throughSlice * SLICE_S) - span);
   const status = sw?.status ?? (trigger.mode === 'single' && !held.frozen ? 'armed' : null);
 
   const unitLabel = (v: number, unit: ReturnType<typeof unitOf>) => {

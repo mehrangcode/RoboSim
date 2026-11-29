@@ -1,7 +1,7 @@
 import { validateManifest, type I2cDevice } from '@robosim/sim-core';
 import { TestArena, bench, dcSupply } from '@robosim/test-fixtures';
 import { describe, expect, it } from 'vitest';
-import { REG, definition, manifest } from './index.js';
+import { REG, definition, manifest, type Mpu6050 } from './index.js';
 
 function writeReg(dev: I2cDevice, reg: number, value: number, t: number): void {
   dev.begin(false, t);
@@ -105,5 +105,24 @@ describe('sensor.mpu6050', () => {
     writeReg(dev, REG.SMPLRT_DIV, 99, t()); // 10 Hz: no new sample for a while
     b.run(0.003);
     expect(b.volts('m.int')).toBeLessThan(0.1);
+  });
+
+  it('snapshots registers and sample clocks, omitting closures, and restores in place', () => {
+    const source = imu();
+    source.wake();
+    source.b.run(0.01);
+    const model = source.b.models['m'] as Mpu6050;
+    const snap = model.snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('random');
+    expect(Object.keys(snap)).not.toContain('device');
+
+    const target = imu();
+    const fresh = target.b.models['m'] as Mpu6050;
+    expect(fresh.snapshot().sleeping).toBe(true);
+    fresh.restoreState(snap);
+    // The captured "awake, sampled" state lands in the existing instance.
+    expect(fresh.snapshot().sleeping).toBe(false);
+    expect(fresh.snapshot().accelG).toEqual(model.snapshot().accelG);
   });
 });

@@ -21,6 +21,10 @@ const inputLog = z.strictObject({
   seed: z.int().min(0).max(0xffff_ffff),
   entries: z.array(entry),
   endSlice: z.int().nonnegative().optional(),
+  forkOf: z
+    .strictObject({ slice: z.int().nonnegative(), parentEndSlice: z.int().nonnegative() })
+    .refine(({ slice, parentEndSlice }) => slice <= parentEndSlice, { path: ['slice'] })
+    .optional(),
 });
 
 const maxSimSeconds = z.number().positive().max(MAX_SIM_SECONDS);

@@ -1,4 +1,6 @@
 import {
+  captureFields,
+  restoreFields,
   stampPullUp,
   type ComponentIO,
   type ComponentModel,
@@ -135,6 +137,19 @@ export class OledSsd1306 implements ComponentModel<OledProps, OledState> {
       pixels: this.render().pixels,
       currentMa: this.stampedA * 1000,
     };
+  }
+
+  /**
+   * Keyframe state (IT-9, ADR-027): supply, timing and the render cache are walked; the nested SSD1306
+   * snapshots itself and is restored into the existing chip. `device` closes over this model — a
+   * deterministic binding `init` recreates on a fresh build — so it is omitted.
+   */
+  snapshotState(): Record<string, unknown> {
+    return captureFields(this, ['device']);
+  }
+
+  restoreState(state: unknown): void {
+    restoreFields(this, state as Record<string, unknown>);
   }
 
   private isOn(): boolean {

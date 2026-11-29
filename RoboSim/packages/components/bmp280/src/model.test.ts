@@ -8,6 +8,7 @@ import {
   manifest,
   rawPressureFor,
   rawTemperatureFor,
+  type Bmp280,
 } from './index.js';
 
 function writeReg(dev: I2cDevice, reg: number, value: number, t: number): void {
@@ -122,5 +123,23 @@ describe('sensor.bmp280', () => {
   it('flags a 5 V supply as over-voltage', () => {
     const { b } = sensor({ volts: 5 });
     expect(b.models['s']?.faults().map((f) => f.code)).toContain('OVER_VOLTAGE');
+  });
+
+  it('snapshots registers and conversion schedule, omitting facades and closures, and restores in place', () => {
+    const source = sensor();
+    source.b.input('s', 'temperatureC', 31);
+    source.b.run(0.005);
+    const model = source.b.models['s'] as Bmp280;
+    const snap = model.snapshotState();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(Object.keys(snap)).not.toContain('random');
+    expect(Object.keys(snap)).not.toContain('i2cDevice');
+    expect(Object.keys(snap)).not.toContain('spiDevice');
+
+    const target = sensor();
+    const fresh = target.b.models['s'] as Bmp280;
+    expect(fresh.snapshot().temperatureC).toBe(22);
+    fresh.restoreState(snap);
+    expect(fresh.snapshot().temperatureC).toBe(31);
   });
 });

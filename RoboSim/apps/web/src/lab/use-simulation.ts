@@ -160,9 +160,16 @@ export function useSimulation(createWorker: () => WorkerLike = createSimWorker) 
     [client, send],
   );
 
+  const previewAt = useCallback((slice: number) => client.previewAt(slice), [client]);
+
   return {
     scene: client.scene,
+    timeline: client.timeline,
+    viewing: client.viewing,
+    seekProgress: client.seekProgress,
+    previewAt,
     frame: client.frame,
+    liveFrame: client.liveFrame,
     error: client.error,
     stalled,
     restart,
