@@ -146,7 +146,10 @@ describe('capture/restore contract on a live scenario (IT-9, needs sim-core ADR-
       const kf = captureKeyframe(scenario, scenario.circuit.sim.slice, 0);
       // The planck graph carries no function-valued state once the patch is applied (ADR-027), so
       // the hash verifies arena checkpoints as well — a skip here would hide a regression.
-      expect(selfCheckKeyframe(scenario, kf, () => buildScenario(id)), id).toBe(true);
+      expect(
+        selfCheckKeyframe(scenario, kf, () => buildScenario(id)),
+        id,
+      ).toBe(true);
     }
   });
 
